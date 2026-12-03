@@ -156,6 +156,41 @@ fn no_open_print_path_creates_and_registers_without_touching_the_backend() {
 }
 
 #[test]
+fn new_branch_is_created_by_git_twig_from_the_base_commit_when_installed() {
+    let repo = setup();
+    let twig_log = repo.root.join("twig.log");
+    executable(
+        &repo.bin.join("git-twig"),
+        &format!(
+            "#!/bin/sh\n[ \"$1\" = new ] || exit 0\nshift\nprintf '%s\\n' \"$*\" >> '{}'\nexec git worktree add \"$@\"\n",
+            twig_log.display()
+        ),
+    );
+    let base = git(&repo.main, &["rev-parse", "main"]);
+
+    let stdout = assert_success(&run_shirei(
+        &repo,
+        &repo.main,
+        &[
+            "branch",
+            "feat/twig",
+            "--base",
+            "main",
+            "--no-open",
+            "--print-path",
+        ],
+    ));
+
+    let expected = repo.worktree_root.join("repo").join("feat-twig");
+    assert_eq!(stdout, format!("{}\n", expected.display()));
+    assert_eq!(git(&expected, &["branch", "--show-current"]), "feat/twig");
+    assert_eq!(
+        fs::read_to_string(&twig_log).unwrap(),
+        format!("-b feat/twig {} {base}\n", expected.display())
+    );
+}
+
+#[test]
 fn non_terminal_stdin_defaults_to_no_open_and_open_overrides_it() {
     let repo = setup();
 

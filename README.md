@@ -542,6 +542,10 @@ All GitHub and GitLab subprocess interaction is isolated in `src/forge.rs`. Comm
 
 `tests/forge_cli_contract.rs` runs Shirei against fake `gh` and `glab` executables. The tests lock the required version checks, repository flags, JSON fields, noninteractive behavior, and the absence of GitLab's implicit push flags. The fake `glab` rejects any flag that glab 1.108 does not list in `glab mr create --help` or `glab mr update --help`, and one test checks the flags Shirei uses against the installed `glab` when there is one.
 
+## Copy-on-write Worktrees
+
+When [git-twig](https://github.com/leostera/git-twig) is installed, Shirei creates worktrees with `git twig new` instead of `git worktree add`. On APFS, reflink-capable Linux filesystems, and ReFS, twig clones unchanged files from an existing checkout, so a new worktree takes a fraction of the disk. The result is an ordinary linked worktree. A new branch starts from its base's commit rather than its ref, so it never tracks the base. Sparse checkouts, `checkout_exclude`, and existing local branches are passed through to `git worktree add`.
+
 ## Sparse Checkouts
 
 `--sparse <dir>...` on `shirei branch` and `shirei stack branch` creates the worktree with `git worktree add --no-checkout`, runs `git sparse-checkout set --cone <dir>...`, then checks out. Top-level files and the files directly inside each parent of a listed directory are always included, as in Git's cone mode. Put `--sparse` last or repeat it, because it takes every following value. Widen the checkout later with `git sparse-checkout add <dir>` inside the worktree.
