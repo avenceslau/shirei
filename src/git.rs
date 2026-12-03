@@ -912,31 +912,37 @@ pub fn create_worktree(
         };
     }
     let sparse_args = sparse_checkout_args(scope)?;
+    // A new branch must not track its base (for example origin/main), or a
+    // later `git push` would target the base branch. Starting it from the
+    // base's commit instead of its ref never sets up tracking, and keeps the
+    // arguments in the `-b <branch> <path> <commit>` form that `git twig new`
+    // checks out without delegating to `git worktree add`.
+    let start_point = match (branch.local, &branch.remote) {
+        (true, _) => None,
+        (false, Some(remote)) => Some(remote.clone()),
+        (false, None) => Some(rev_parse_commit(repo, base.unwrap_or("HEAD"))?),
+    };
     if let Some(parent) = target.parent() {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("create worktree parent {}", parent.display()))?;
     }
 
-    let mut args: Vec<String> = vec!["worktree".into(), "add".into()];
+    let mut args: Vec<String> = if twig_installed() {
+        vec!["twig".into(), "new".into()]
+    } else {
+        vec!["worktree".into(), "add".into()]
+    };
     if sparse_args.is_some() {
         args.push("--no-checkout".into());
     }
-    if branch.local {
-        args.push(target.display().to_string());
-        args.push(branch.local_name.clone());
-    } else if let Some(remote) = &branch.remote {
-        args.push(target.display().to_string());
-        args.extend(["-b".into(), branch.local_name.clone(), remote.clone()]);
-    } else {
-        // A new branch must not track its base (for example origin/main), or a
-        // later `git push` would target the base branch.
-        args.push("--no-track".into());
-        args.push(target.display().to_string());
-        args.extend(["-b".into(), branch.local_name.clone()]);
-        // start-point; without one git forks off current HEAD
-        if let Some(base) = base {
-            args.push(base.to_string());
-        }
+    match start_point {
+        None => args.extend([target.display().to_string(), branch.local_name.clone()]),
+        Some(start_point) => args.extend([
+            "-b".into(),
+            branch.local_name.clone(),
+            target.display().to_string(),
+            start_point,
+        ]),
     }
     let created_branch = (!branch.local).then_some(branch.local_name.as_str());
 
@@ -961,6 +967,16 @@ pub fn create_worktree(
         )));
     }
     Ok(WorktreeOutcome::Created)
+}
+
+/// Whether `git twig` is installed. Its `new` command takes `git worktree
+/// add` arguments and, on copy-on-write filesystems, shares unchanged files
+/// with an existing checkout instead of writing new copies.
+fn twig_installed() -> bool {
+    Command::new("git")
+        .args(["twig", "--version"])
+        .output()
+        .is_ok_and(|output| output.status.success())
 }
 
 fn run_checkout_step(directory: &Path, args: &[String]) -> Result<()> {
