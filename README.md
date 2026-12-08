@@ -122,11 +122,16 @@ current model when that is unset.
 
 The extension also registers a `shirei_handoff` tool for delegating work to
 another Pi session. Ask the current agent to hand a task to a repository,
-branch, and base ref. The agent authors a self-contained first prompt, the
-extension lets you edit it, then Shirei creates or reuses the worktree session.
-An existing Pi in the destination receives the prompt as a follow-up; otherwise
-the extension starts Pi there. The source session remains open and regains
-focus, and uncommitted changes are not copied.
+branch, and base ref. The agent authors a self-contained first prompt and can
+add a label, sparse directories, and `install: "sync"`. The extension lets you
+edit the prompt and confirm, then runs `shirei branch --no-open --print-path`
+to create or reuse the worktree without opening a session. An existing Pi in
+the worktree receives the prompt as a follow-up. Otherwise the extension runs
+`shirei tab` to start `pi --name <label>` in a new, unfocused tab of the
+current tmux, Herdr, or Rex session, and Pi picks the prompt up as its first
+message. The label defaults to the branch name after its last `/`. The tab
+stays open as a shell in the worktree after Pi exits, focus never moves, and
+uncommitted changes are not copied.
 
 ## tmux Binding
 
@@ -273,6 +278,15 @@ shirei branch feature/my-change --base origin/main --no-open --print-path \
 is set; `--open` forces a session. New branches never track their base, so the
 first `git push -u` sets the upstream.
 
+Open a labelled, unfocused tab in the current session with a shell in the
+worktree, and start a command in it; the tab stays open after the command
+exits:
+
+```bash
+W=$(shirei branch feature/my-change --base origin/main --no-open --print-path)
+shirei tab "$W" --label "my change" -- pi --name "my change"
+```
+
 Register one worktree that was created with `git worktree add`:
 
 ```bash
@@ -357,6 +371,7 @@ shirei worktrees unfinished
 | `shirei branch <name> --no-open --print-path` | Create and register the worktree without a session and print its path. |
 | `shirei branch <name> --sparse <dir>...` | Check out only these directories (cone-mode sparse checkout). |
 | `shirei branch <name> --install=sync\|background\|none` | Run the detected setup command in the foreground, in a session window, or not at all. |
+| `shirei tab <path> [--label <text>] [-- <command>...]` | Open an unfocused tab (a window in tmux and Rex) in the current session with a shell in `<path>`, and type `<command>` into it. |
 | `shirei recent` | Print recent directories. |
 | `shirei sessions` | Print live sessions from the configured backend. |
 | `shirei kill` | Select backend sessions or workspaces to close. |

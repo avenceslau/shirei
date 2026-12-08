@@ -140,20 +140,25 @@ pub fn close_workspace(id: &str) -> Result<()> {
     )
 }
 
-pub fn run_in_new_tab(workspace: &str, path: &Path, cmd: &str) -> Result<()> {
+/// Open a labelled tab in `workspace` without focusing it and run `command`
+/// in its shell, so the tab stays open as a shell after `command` exits.
+pub fn open_tab(workspace: &str, path: &Path, label: &str, command: Option<&str>) -> Result<()> {
     let output = Command::new("herdr")
         .args(["tab", "create", "--workspace", workspace, "--cwd"])
         .arg(path)
-        .args(["--label", "install", "--no-focus"])
+        .args(["--label", label, "--no-focus"])
         .output()
         .context("failed to run `herdr tab create`")?;
     let value: serde_json::Value = parse_output(output, "herdr tab create")?;
+    let Some(command) = command else {
+        return Ok(());
+    };
     let pane = value["result"]["root_pane"]["pane_id"]
         .as_str()
         .ok_or_else(|| anyhow!("herdr tab create returned no pane id"))?;
     run_status(
         Command::new("herdr")
-            .args(["pane", "run", pane, cmd])
+            .args(["pane", "run", pane, command])
             .stdout(Stdio::null()),
         "herdr pane run",
     )
