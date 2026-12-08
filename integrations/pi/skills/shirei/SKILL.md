@@ -46,6 +46,7 @@ Prefer installed help and source over remembered flags or stale documentation.
 | Open the main picker | `shirei` or `shirei pick` | Interactive; selecting a directory opens or reuses a backend session. |
 | Create a worktree as an agent | `shirei branch NAME --base BASE --no-open --print-path [--sparse DIR...] [--install=sync]` | Prints only the path; no session or terminal switch. Use this instead of `git worktree add`. |
 | Open a branch worktree | `shirei branch [NAME] [-b BASE]` | Interactive unless enough information is supplied. |
+| Start a command beside the current work | `shirei tab PATH [--label TEXT] [-- COMMAND...]` | Opens an unfocused tab (tmux/Rex window, Herdr tab) in the current session; the tab stays a shell after COMMAND exits. |
 | Register a worktree made with git | `shirei worktrees add PATH` | Upserts one entry; no full scan. |
 | List recent directories | `shirei recent` | Read-only; prints timestamp and path. |
 | List live sessions | `shirei sessions` | Read-only; uses the configured backend. |
@@ -120,6 +121,12 @@ W=$(shirei branch feature/name --base origin/main --no-open --print-path --insta
 - `--install=sync` runs the detected setup command (`pnpm install`, `make install`, `cargo build`, ...) in the foreground and exits non-zero when it fails; the worktree remains. `--install=none` skips it. Without a session, background setup is skipped.
 - `--sparse DIR...` checks out only those directories (cone mode). Put it last; it takes every following value.
 - `checkout_exclude` in the config keeps files such as `.dev.vars*` from being written, which avoids sandbox `Operation not permitted` failures. A failed checkout removes the partial directory and the new branch, so rerunning is safe.
+
+To start another agent or command in the new worktree without leaving the current session, open a tab there:
+
+```bash
+shirei tab "$W" --label "feature name" -- pi --name "feature name"
+```
 
 If a worktree was already created with git, register it with `shirei worktrees add PATH` instead of running `shirei worktrees scan`.
 
@@ -297,7 +304,7 @@ Supported examples:
 /shirei stack submit --branch feature/ui --dry-run
 ```
 
-`/shirei branch` and `/shirei stack branch` require Pi to run inside tmux, Herdr, or Rex and open the session (`--open`). `/shirei worktrees prune` is intentionally blocked because prune requires an interactive terminal. Only the `/shirei stack submit` slash command requires `--dry-run`; Pi does not block running `shirei stack submit` through bash. For LLM-assisted cascade rebases, use the `shirei_stack_rebase_assist` tool rather than a plain `/shirei stack rebase` command.
+`/shirei branch` and `/shirei stack branch` require Pi to run inside tmux, Herdr, or Rex and open the session (`--open`), switching the terminal to it. `shirei_handoff` does not: it creates the worktree with `--no-open` and starts Pi in a tab of the current session. `/shirei worktrees prune` is intentionally blocked because prune requires an interactive terminal. Only the `/shirei stack submit` slash command requires `--dry-run`; Pi does not block running `shirei stack submit` through bash. For LLM-assisted cascade rebases, use the `shirei_stack_rebase_assist` tool rather than a plain `/shirei stack rebase` command.
 
 The extension also registers `shirei_pr_create`. Use it for standalone PR/MR creation instead of invoking forge CLIs directly. It requires a short title and body that follow the `pr-description` skill, accepts an optional repository, base, and draft flag, runs `shirei pr create --dry-run`, shows the final review in the preview, and offers Create, Create as draft, or Cancel with a note before pushing or creating it. Calls run one at a time.
 
@@ -310,7 +317,13 @@ The extension also registers the `shirei_handoff` tool. Use it only when the use
 - a base commit or branch for new work
 - a self-contained first prompt authored by the current agent
 
-The user can edit and confirm the prompt before anything is sent. The extension creates or reuses the destination worktree and Shirei session, delivers to an existing Pi as a follow-up, or starts Pi there when necessary. It restores focus to the source session and does not copy uncommitted changes.
+It optionally accepts:
+
+- `label`: the tab label and Pi session name, such as a ticket key and a few words; defaults to the branch name after its last `/`
+- `sparse`: directories for a cone-mode sparse checkout of a new worktree
+- `install`: `sync` to run the detected setup command before Pi starts, or `none` (the default)
+
+The user can edit the prompt and confirm before anything is created. The extension then runs `shirei branch NAME --base BASE --no-open --print-path --install=... [--sparse DIR...]`, so no backend session is created and focus never moves. It queues the prompt for the worktree: a Pi already running there receives it as a follow-up and no tab opens. Otherwise it runs `shirei tab PATH --label LABEL -- pi --name LABEL`, which opens an unfocused tab in the current tmux, Herdr, or Rex session; the new Pi picks the queued prompt up as its first message, after project trust and extension startup. The tab stays open as a shell in the worktree after Pi exits. Uncommitted changes are not copied.
 
 ## Configuration
 

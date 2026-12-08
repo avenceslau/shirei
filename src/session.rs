@@ -113,8 +113,16 @@ impl Backend {
     pub fn run_setup(self, id: &str, path: &Path, cmd: &str) -> Result<()> {
         match self {
             Self::Tmux => tmux::run_in_new_window(id, "install", path, cmd),
-            Self::Herdr => herdr::run_in_new_tab(id, path, cmd),
+            Self::Herdr => herdr::open_tab(id, path, "install", Some(cmd)),
             Self::Rex => rex::run_in_new_window(id, path, cmd),
+        }
+    }
+
+    pub fn open_tab(self, id: &str, path: &Path, label: &str, command: Option<&str>) -> Result<()> {
+        match self {
+            Self::Tmux => tmux::open_window(id, label, path, command),
+            Self::Herdr => herdr::open_tab(id, path, label, command),
+            Self::Rex => rex::open_unfocused_window(id, path, label, command),
         }
     }
 }

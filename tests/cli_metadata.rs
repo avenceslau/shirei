@@ -66,6 +66,11 @@ fn capabilities_json_lists_commands_and_flags_from_the_parser() {
     assert!(flags("shirei pr create").contains(&"--remote".to_string()));
     assert!(!flags("shirei pr create").contains(&"--expected-head".to_string()));
     assert!(flags("shirei worktrees prune").contains(&"--merged".to_string()));
+    assert_eq!(
+        command("shirei tab")["positionals"],
+        serde_json::json!(["path", "command"])
+    );
+    assert_eq!(flags("shirei tab"), ["--label"]);
     command("shirei worktrees add");
     command("shirei capabilities");
 }

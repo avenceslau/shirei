@@ -56,7 +56,13 @@ struct CreateResponse {
 }
 
 #[derive(Deserialize)]
+struct WindowResponse {
+    block_ids: Vec<String>,
+}
+
+#[derive(Deserialize)]
 struct BlockInspectResponse {
+    session_id: String,
     block: InspectedBlock,
 }
 
@@ -90,8 +96,16 @@ pub fn list_sessions() -> Result<Vec<Session>> {
         .collect()
 }
 
+/// Rex 1.0 sets only `REX_BLOCK` in its terminals, so the session comes from
+/// the block when `REX_SESSION` is unset.
 pub fn current_session_id() -> Result<Option<String>> {
-    Ok(std::env::var("REX_SESSION").ok())
+    if let Some(session) = std::env::var("REX_SESSION")
+        .ok()
+        .filter(|id| !id.is_empty())
+    {
+        return Ok(Some(session));
+    }
+    Ok(inspect_current_block()?.map(|response| response.session_id))
 }
 
 pub fn create_session(name: &str, path: &Path) -> Result<String> {
@@ -153,6 +167,39 @@ fn open_window(session: &str, path: &Path) -> Result<()> {
         .output()
         .context("failed to run `rex window new`; is rex installed?")?;
     ensure_success(output, "rex window new")
+}
+
+/// Open a labelled window in `session` without focusing it and type `command`
+/// into its shell, so the window stays open as a shell after `command` exits.
+pub fn open_unfocused_window(
+    session: &str,
+    path: &Path,
+    label: &str,
+    command: Option<&str>,
+) -> Result<()> {
+    let output = Command::new("rex")
+        .args(["window", "new", "--session", session, "--cwd"])
+        .arg(path)
+        .args(["--focus=false", "--json", label])
+        .output()
+        .context("failed to run `rex window new`; is rex installed?")?;
+    let response: WindowResponse = parse_output(output, "rex window new")?;
+    let Some(command) = command else {
+        return Ok(());
+    };
+    let block = response
+        .block_ids
+        .first()
+        .context("rex window new returned no block")?;
+
+    for (subcommand, input) in [("send", command), ("send-key", "enter")] {
+        let output = Command::new("rex")
+            .args([subcommand, "--session", session, "--block", block, input])
+            .output()
+            .with_context(|| format!("failed to run `rex {subcommand}`"))?;
+        ensure_success(output, &format!("rex {subcommand}"))?;
+    }
+    Ok(())
 }
 
 pub fn select_session(id: &str) -> Result<()> {
@@ -233,13 +280,18 @@ fn block_path(session: &str, block: &str) -> Option<String> {
 }
 
 fn current_client() -> Option<String> {
-    let block = std::env::var("REX_BLOCK").ok()?;
+    inspect_current_block().ok().flatten()?.block.owner
+}
+
+fn inspect_current_block() -> Result<Option<BlockInspectResponse>> {
+    let Some(block) = std::env::var("REX_BLOCK").ok().filter(|id| !id.is_empty()) else {
+        return Ok(None);
+    };
     let output = Command::new("rex")
         .args(["block", "inspect", &block, "--json"])
         .output()
-        .ok()?;
-    let response: BlockInspectResponse = parse_output(output, "rex block inspect").ok()?;
-    response.block.owner
+        .context("failed to run `rex block inspect`; is rex installed?")?;
+    parse_output(output, "rex block inspect").map(Some)
 }
 
 fn parse_output<T: serde::de::DeserializeOwned>(output: Output, command: &str) -> Result<T> {
@@ -315,6 +367,40 @@ mod tests {
 
         assert_eq!(view.windows.len(), 1);
         assert_eq!(view.windows[0].layers[0].blocks[0].block_id, "block:1");
+    }
+
+    #[test]
+    fn block_inspect_contract_deserializes() {
+        let response: BlockInspectResponse = serde_json::from_str(
+            r#"{
+                "session_id": "session:1",
+                "block": {
+                    "block_id": "block:1",
+                    "label": "shell",
+                    "window_id": "window:1",
+                    "owner": "client:1"
+                },
+                "api": {}
+            }"#,
+        )
+        .unwrap();
+
+        assert_eq!(response.session_id, "session:1");
+        assert_eq!(response.block.owner.as_deref(), Some("client:1"));
+    }
+
+    #[test]
+    fn window_new_contract_deserializes() {
+        let response: WindowResponse = serde_json::from_str(
+            r#"{
+                "window_id": "window:1",
+                "block_ids": ["block:1"],
+                "revision": 2
+            }"#,
+        )
+        .unwrap();
+
+        assert_eq!(response.block_ids, ["block:1"]);
     }
 
     #[test]

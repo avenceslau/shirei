@@ -125,6 +125,41 @@ pub fn run_in_new_window(session: &str, window_name: &str, cwd: &Path, cmd: &str
     Ok(())
 }
 
+/// Open a named window in `session` without selecting it and type `command`
+/// into its shell, so the window stays open as a shell after `command` exits.
+pub fn open_window(session: &str, name: &str, cwd: &Path, command: Option<&str>) -> Result<()> {
+    let target = format!("{session}:");
+    let output = Command::new("tmux")
+        .args(["new-window", "-d", "-P", "-F", "#{pane_id}", "-t", &target])
+        .args(["-n", name, "-c"])
+        .arg(cwd)
+        .output()
+        .context("failed to spawn tmux new-window")?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(anyhow!("tmux new-window failed: {}", stderr.trim()));
+    }
+    let Some(command) = command else {
+        return Ok(());
+    };
+    let pane = String::from_utf8_lossy(&output.stdout).trim().to_string();
+
+    for keys in [&["-l", "--", command][..], &["Enter"]] {
+        let status = Command::new("tmux")
+            .args(["send-keys", "-t", &pane])
+            .args(keys)
+            .status()
+            .context("failed to run tmux send-keys")?;
+        if !status.success() {
+            return Err(anyhow!(
+                "tmux send-keys exited with status {}",
+                status.code().unwrap_or(-1)
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub fn switch_or_attach(name: &str) -> Result<()> {
     let action = if std::env::var_os("TMUX").is_some() {
         "switch-client"

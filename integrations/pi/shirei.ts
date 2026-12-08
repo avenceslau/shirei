@@ -36,51 +36,26 @@ interface PendingStackRebase {
 	currentFiles?: string[];
 }
 
-async function rexClientForBlock(pi: ExtensionAPI) {
-	if (!process.env.REX_BLOCK) return undefined;
-	const result = await pi.exec("rex", ["block", "inspect", process.env.REX_BLOCK, "--json"], { timeout: 10_000 });
-	if (result.code !== 0) return undefined;
-	const value = JSON.parse(result.stdout) as { block?: { owner?: string } };
-	return value.block?.owner;
-}
+const HANDOFF_POLL_INTERVAL_MS = 100;
+const EXISTING_PI_WAIT_MS = 1_000;
+const NEW_PI_WAIT_MS = 5_000;
+const SYNC_INSTALL_TIMEOUT_MS = 1_200_000;
 
-async function selectRexSession(pi: ExtensionAPI, session: string, client?: string) {
-	const args = client ? ["--client", client] : [];
-	args.push("do", "session.select", `session_id=${session}`);
-	return pi.exec("rex", args, { timeout: 10_000 });
-}
-
-async function findRexSessionByPath(pi: ExtensionAPI, target: string) {
-	const listed = await pi.exec("rex", ["ls", "--json"], { timeout: 10_000 });
-	if (listed.code !== 0) return undefined;
-	const value = JSON.parse(listed.stdout) as { sessions?: Array<{ session_id?: string }> };
-	for (const item of value.sessions ?? []) {
-		if (!item.session_id) continue;
-		const inspected = await pi.exec("rex", ["session", "inspect", item.session_id, "--json"], { timeout: 10_000 });
-		if (inspected.code !== 0) continue;
-		const view = JSON.parse(inspected.stdout) as {
-			windows?: Array<{ layers?: Array<{ blocks?: Array<{ block_id?: string; creator_name?: string }> }> }>;
-		};
-		const blocks = (view.windows ?? []).flatMap((window) =>
-			(window.layers ?? []).flatMap((layer) => layer.blocks ?? []),
-		);
-		for (const block of blocks) {
-			if (!block.block_id || block.creator_name !== "com.superlogical.terminal") continue;
-			const called = await pi.exec(
-				"rex",
-				["block", "call", "--session", item.session_id, "--block", block.block_id, "process"],
-				{ timeout: 10_000 },
-			);
-			if (called.code !== 0) continue;
-			const processValue = JSON.parse(called.stdout) as {
-				foreground?: { cwd?: string };
-				child?: { cwd?: string };
-			};
-			const cwd = processValue.foreground?.cwd ?? processValue.child?.cwd;
-			if (cwd && resolve(cwd) === target) return item.session_id;
+async function waitForRemoval(path: string, timeoutMs: number, signal?: AbortSignal) {
+	const deadline = Date.now() + timeoutMs;
+	while (Date.now() < deadline) {
+		signal?.throwIfAborted();
+		try {
+			await access(path);
+		} catch (error) {
+			if (typeof error === "object" && error !== null && "code" in error && error.code === "ENOENT") {
+				return true;
+			}
+			throw error;
 		}
+		await new Promise((done) => setTimeout(done, HANDOFF_POLL_INTERVAL_MS));
 	}
-	return undefined;
+	return false;
 }
 
 const DEFAULT_REBASE_MODEL_ORDER = (process.env.SHIREI_REBASE_MODEL_ORDER ?? "")
@@ -641,21 +616,46 @@ export default function (pi: ExtensionAPI) {
 		label: "Shirei Handoff",
 		executionMode: "sequential",
 		description:
-			"Create or reuse a Shirei branch worktree and send an editable, agent-authored first prompt to Pi in that session. The repository must be an existing path. Uncommitted changes are not transferred.",
-		promptSnippet: "Hand work to Pi in another Shirei branch session",
+			"Create or reuse a Shirei branch worktree and send an editable, agent-authored first prompt to Pi there. A Pi already running in the worktree receives it as a follow-up; otherwise Pi starts in a new, unfocused tab of the current tmux, Herdr, or Rex session. The repository must be an existing path. Uncommitted changes are not transferred.",
+		promptSnippet: "Hand work to Pi in another Shirei branch worktree",
 		promptGuidelines: [
 			"Use shirei_handoff only when the user explicitly asks to delegate work to another Shirei/Pi session.",
 			"Before calling shirei_handoff, resolve the target repository path and provide a self-contained first prompt for the destination agent.",
+			"Give shirei_handoff a short label (for example a ticket key and a few words) when the branch name alone does not say what the work is; it names the new tab and the Pi session.",
+			"Pass sparse directories to shirei_handoff for large monorepos, and install: \"sync\" when the destination needs dependencies installed before it starts.",
 		],
 		parameters: Type.Object({
 			repository: Type.String({ description: "Absolute or current-directory-relative path to the target repository" }),
 			branch: Type.String({ description: "Destination branch to create or reuse" }),
 			base: Type.String({ description: "Commit or branch from which to create a new destination branch" }),
 			prompt: Type.String({ description: "Self-contained first prompt authored for the destination Pi agent" }),
+			label: Type.Optional(
+				Type.String({
+					description: "Tab label and Pi session name; defaults to the branch name after its last slash",
+				}),
+			),
+			sparse: Type.Optional(
+				Type.Array(Type.String(), {
+					description: "Directories to check out (cone-mode sparse checkout) when creating a new worktree",
+				}),
+			),
+			install: Type.Optional(
+				Type.Union([Type.Literal("sync"), Type.Literal("none")], {
+					description: "Run the detected setup command before Pi starts (sync) or skip it (none, the default)",
+				}),
+			),
 		}),
-		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+		async execute(_toolCallId, params, signal, _onUpdate, ctx) {
 			if (ctx.mode !== "tui") {
 				throw new Error("shirei_handoff requires Pi interactive mode so the prompt can be reviewed");
+			}
+			if (
+				!process.env.TMUX &&
+				!process.env.HERDR_WORKSPACE_ID &&
+				!process.env.REX_SESSION &&
+				!process.env.REX_BLOCK
+			) {
+				throw new Error("shirei_handoff requires Pi to be running inside tmux, Herdr, or Rex");
 			}
 
 			const requestedRepository = repositoryInput(params.repository, ctx.cwd);
@@ -671,6 +671,9 @@ export default function (pi: ExtensionAPI) {
 			if (!branch || !base) {
 				throw new Error("A destination branch and base ref are required");
 			}
+			const label = params.label?.trim() || branch.slice(branch.lastIndexOf("/") + 1);
+			const sparse = (params.sparse ?? []).map((directory) => directory.trim()).filter(Boolean);
+			const install = params.install ?? "none";
 
 			const branchCheck = await pi.exec("git", ["check-ref-format", "--branch", branch], {
 				cwd: repository,
@@ -694,10 +697,17 @@ export default function (pi: ExtensionAPI) {
 					details: { cancelled: true },
 				};
 			}
-			const confirmed = await ctx.ui.confirm(
-				"Send Shirei handoff?",
-				`${repository}\nbranch: ${branch}\nbase: ${base}\n\nThe current session will remain open.`,
-			);
+			const summary = [
+				repository,
+				`branch: ${branch}`,
+				`base: ${base}`,
+				`label: ${label}`,
+				...(sparse.length > 0 ? [`sparse: ${sparse.join(" ")}`] : []),
+				`install: ${install}`,
+				"",
+				"Pi starts in a new tab of this session unless one is already running in the worktree.",
+			];
+			const confirmed = await ctx.ui.confirm("Send Shirei handoff?", summary.join("\n"));
 			if (!confirmed) {
 				return {
 					content: [{ type: "text" as const, text: "Shirei handoff cancelled." }],
@@ -705,118 +715,20 @@ export default function (pi: ExtensionAPI) {
 				};
 			}
 
-			const localRefs = await pi.exec("git", ["for-each-ref", "--format=%(refname:short)", "refs/heads"], {
+			const branchArgs = ["branch", branch, "--base", base, "--no-open", "--print-path", `--install=${install}`];
+			if (sparse.length > 0) {
+				branchArgs.push("--sparse", ...sparse);
+			}
+			const branchResult = await pi.exec("shirei", branchArgs, {
 				cwd: repository,
-				timeout: 10_000,
+				timeout: install === "sync" ? SYNC_INSTALL_TIMEOUT_MS : 180_000,
 			});
-			if (localRefs.code !== 0) {
-				throw new Error(localRefs.stderr.trim() || "Unable to list local branches");
-			}
-			const localBranches = new Set(
-				localRefs.stdout
-					.split("\n")
-					.map((value) => value.trim())
-					.filter(Boolean),
-			);
-			let localBranch = branch;
-			if (!localBranches.has(branch)) {
-				const remoteRefs = await pi.exec("git", ["for-each-ref", "--format=%(refname:short)", "refs/remotes"], {
-					cwd: repository,
-					timeout: 10_000,
-				});
-				if (remoteRefs.code !== 0) {
-					throw new Error(remoteRefs.stderr.trim() || "Unable to list remote branches");
-				}
-				for (const remote of remoteRefs.stdout
-					.split("\n")
-					.map((value) => value.trim())
-					.filter(Boolean)) {
-					if (remote.endsWith("/HEAD")) continue;
-					const separator = remote.indexOf("/");
-					if (separator < 0) continue;
-					const candidate = remote.slice(separator + 1);
-					if (remote === branch && !localBranches.has(candidate)) {
-						localBranch = candidate;
-						break;
-					}
-				}
-			}
-
-			const backend = process.env.HERDR_WORKSPACE_ID
-				? "herdr"
-				: process.env.TMUX
-					? "tmux"
-					: process.env.REX_SESSION
-						? "rex"
-						: undefined;
-			if (!backend) {
-				throw new Error("shirei_handoff requires Pi to be running inside tmux, Herdr, or Rex");
-			}
-			let sourceSession: string | undefined;
-			let sourceRexClient: string | undefined;
-			if (backend === "tmux") {
-				const current = await pi.exec("tmux", ["display-message", "-p", "#{session_name}"], { timeout: 10_000 });
-				if (current.code !== 0) {
-					throw new Error(current.stderr.trim() || "Unable to determine the current tmux session");
-				}
-				sourceSession = current.stdout.trim();
-			} else if (backend === "herdr") {
-				sourceSession = process.env.HERDR_WORKSPACE_ID;
-			} else {
-				sourceSession = process.env.REX_SESSION;
-				sourceRexClient = await rexClientForBlock(pi);
-			}
-
-			let branchResult;
-			try {
-				branchResult = await pi.exec("shirei", ["branch", branch, "--base", base, "--open"], {
-					cwd: repository,
-					timeout: 180_000,
-				});
-			} finally {
-				if (sourceSession) {
-					if (backend === "tmux") {
-						await pi.exec("tmux", ["switch-client", "-t", sourceSession], { timeout: 10_000 }).catch(() => undefined);
-					} else if (backend === "herdr") {
-						await pi.exec("herdr", ["workspace", "focus", sourceSession], { timeout: 10_000 }).catch(() => undefined);
-					} else {
-						await selectRexSession(pi, sourceSession, sourceRexClient).catch(() => undefined);
-					}
-				}
-			}
 			if (branchResult.code !== 0 || branchResult.killed) {
 				throw new Error(branchResult.stderr.trim() || `shirei branch exited with status ${branchResult.code}`);
 			}
-
-			const worktreeList = await pi.exec("git", ["worktree", "list", "--porcelain"], {
-				cwd: repository,
-				timeout: 10_000,
-			});
-			if (worktreeList.code !== 0) {
-				throw new Error(worktreeList.stderr.trim() || "Unable to locate the destination worktree");
-			}
-			let candidatePath: string | undefined;
-			let candidateBranch: string | undefined;
-			let targetPath: string | undefined;
-			for (const line of `${worktreeList.stdout}\n`.split("\n")) {
-				if (line.startsWith("worktree ")) {
-					candidatePath = line.slice("worktree ".length).trim();
-				} else if (line.startsWith("branch ")) {
-					candidateBranch = line
-						.slice("branch ".length)
-						.trim()
-						.replace(/^refs\/heads\//, "");
-				} else if (line === "") {
-					if (candidatePath && candidateBranch === localBranch) {
-						targetPath = candidatePath;
-						break;
-					}
-					candidatePath = undefined;
-					candidateBranch = undefined;
-				}
-			}
+			const targetPath = branchResult.stdout.trim().split("\n").pop()?.trim();
 			if (!targetPath) {
-				throw new Error(`Shirei completed but no worktree for ${localBranch} was found`);
+				throw new Error(`shirei branch printed no worktree path for ${branch}`);
 			}
 			const target = await realpath(targetPath).catch(() => resolve(targetPath));
 
@@ -833,25 +745,26 @@ export default function (pi: ExtensionAPI) {
 			const handoff: ShireiHandoff = {
 				target,
 				repository,
-				branch: localBranch,
+				branch,
 				prompt: editedPrompt.trim(),
 				createdAt: Date.now(),
 			};
 			await writeFile(temporaryPath, JSON.stringify(handoff), { encoding: "utf8", mode: 0o600 });
 			await rename(temporaryPath, queuePath);
 
-			let consumedByExisting = false;
-			const existingDeadline = Date.now() + 1_000;
-			while (Date.now() < existingDeadline) {
-				try {
-					await access(queuePath);
-				} catch {
-					consumedByExisting = true;
-					break;
-				}
-				await new Promise((done) => setTimeout(done, 100));
-			}
-			if (consumedByExisting) {
+			const resultDetails = {
+				repository,
+				branch,
+				base,
+				target,
+				label,
+			};
+			const takenByExistingPi = await waitForRemoval(queuePath, EXISTING_PI_WAIT_MS, signal).catch(async (error) => {
+				// The file may already be claimed; rethrowing the wait's error matters more than this cleanup.
+				await unlink(queuePath).catch(() => undefined);
+				throw error;
+			});
+			if (takenByExistingPi) {
 				return {
 					content: [
 						{
@@ -859,106 +772,38 @@ export default function (pi: ExtensionAPI) {
 							text: `Delivered the handoff to the existing Pi session in ${target}.`,
 						},
 					],
-					details: { repository, branch: localBranch, base, target, startedPi: false, pending: false },
+					details: {
+						...resultDetails,
+						startedPi: false,
+						pending: false,
+					},
 				};
 			}
 
-			let launchError: string | undefined;
-			if (backend === "tmux") {
-				const sessions = await pi.exec("tmux", ["list-sessions", "-F", "#{session_name}\t#{session_path}"], {
-					timeout: 10_000,
-				});
-				const destination = sessions.stdout
-					.split("\n")
-					.map((line) => line.split("\t"))
-					.find((parts) => parts.length >= 2 && resolve(parts.slice(1).join("\t")) === target)?.[0];
-				if (!destination) {
-					launchError = `Unable to find the tmux session for ${target}`;
-				} else {
-					const launched = await pi.exec(
-						"tmux",
-						["new-window", "-d", "-t", destination, "-n", "pi", "-c", target, "pi"],
-						{ timeout: 10_000 },
-					);
-					if (launched.code !== 0) launchError = launched.stderr.trim() || "Unable to start Pi in tmux";
-				}
-			} else if (backend === "herdr") {
-				const snapshot = await pi.exec("herdr", ["api", "snapshot"], { timeout: 10_000 });
-				if (snapshot.code !== 0) {
-					launchError = snapshot.stderr.trim() || "Unable to read Herdr workspaces";
-				} else {
-					const value = JSON.parse(snapshot.stdout) as {
-						result?: {
-							snapshot?: {
-								panes?: Array<{ workspace_id?: string; cwd?: string }>;
-							};
-						};
-					};
-					const workspace = value.result?.snapshot?.panes?.find(
-						(pane) => pane.cwd && resolve(pane.cwd) === target,
-					)?.workspace_id;
-					if (!workspace) {
-						launchError = `Unable to find the Herdr workspace for ${target}`;
-					} else {
-						const tab = await pi.exec(
-							"herdr",
-							["tab", "create", "--workspace", workspace, "--cwd", target, "--label", "pi", "--no-focus"],
-							{ timeout: 10_000 },
-						);
-						if (tab.code !== 0) {
-							launchError = tab.stderr.trim() || "Unable to create a Herdr tab for Pi";
-						} else {
-							const tabValue = JSON.parse(tab.stdout) as { result?: { root_pane?: { pane_id?: string } } };
-							const pane = tabValue.result?.root_pane?.pane_id;
-							if (!pane) {
-								launchError = "Herdr returned no pane for the new Pi tab";
-							} else {
-								const launched = await pi.exec("herdr", ["pane", "run", pane, "pi"], { timeout: 10_000 });
-								if (launched.code !== 0) launchError = launched.stderr.trim() || "Unable to start Pi in Herdr";
-							}
-						}
-					}
-				}
-			} else {
-				const destination = await findRexSessionByPath(pi, target);
-				if (!destination) {
-					launchError = `Unable to find the Rex session for ${target}`;
-				} else {
-					const launched = await pi.exec(
-						"rex",
-						["window", "new", "--session", destination, "--cwd", target, "--focus=false", "pi", "--", "pi"],
-						{ timeout: 10_000 },
-					);
-					if (launched.code !== 0) launchError = launched.stderr.trim() || "Unable to start Pi in Rex";
-				}
-			}
-
-			if (launchError) {
+			const launched = await pi.exec("shirei", ["tab", target, "--label", label, "--", "pi", "--name", label], {
+				cwd: target,
+				timeout: 30_000,
+			});
+			if (launched.code !== 0 || launched.killed) {
 				await unlink(queuePath).catch(() => undefined);
-				throw new Error(launchError);
+				throw new Error(launched.stderr.trim() || `shirei tab exited with status ${launched.code}`);
 			}
 
-			let delivered = false;
-			const deliveryDeadline = Date.now() + 5_000;
-			while (Date.now() < deliveryDeadline) {
-				try {
-					await access(queuePath);
-				} catch {
-					delivered = true;
-					break;
-				}
-				await new Promise((done) => setTimeout(done, 100));
-			}
+			const delivered = await waitForRemoval(queuePath, NEW_PI_WAIT_MS, signal);
 			return {
 				content: [
 					{
 						type: "text" as const,
 						text: delivered
-							? `Started Pi and delivered the handoff in ${target}.`
-							: `Started Pi in ${target}; the handoff is queued and may be waiting for project trust or extension startup.`,
+							? `Started Pi in a new "${label}" tab and delivered the handoff in ${target}.`
+							: `Started Pi in a new "${label}" tab in ${target}; the handoff is queued and may be waiting for project trust or extension startup.`,
 					},
 				],
-				details: { repository, branch: localBranch, base, target, startedPi: true, pending: !delivered },
+				details: {
+					...resultDetails,
+					startedPi: true,
+					pending: !delivered,
+				},
 			};
 		},
 	});

@@ -56,6 +56,18 @@ enum Cmd {
         #[command(flatten)]
         options: WorktreeOptions,
     },
+    /// Open a tab in the current session with a shell in PATH, without focusing
+    /// it, and type COMMAND into that shell.
+    Tab {
+        /// Directory to start the shell in.
+        path: PathBuf,
+        /// Tab label. Defaults to the directory name.
+        #[arg(long)]
+        label: Option<String>,
+        /// Command to run in the shell; the tab stays open after it exits.
+        #[arg(last = true)]
+        command: Vec<String>,
+    },
     /// Print recent directories.
     Recent,
     /// Print live sessions known to the configured backend.
@@ -275,6 +287,11 @@ fn main() -> Result<()> {
             base,
             options,
         } => run_branch(name.as_deref(), base.as_deref(), &options),
+        Cmd::Tab {
+            path,
+            label,
+            command,
+        } => run_tab(&path, label.as_deref(), &command),
         Cmd::Recent => run_recent(),
         Cmd::Sessions => run_sessions(),
         Cmd::Kill => run_kill(),
@@ -505,6 +522,48 @@ fn open_session(
         id
     };
     backend.activate(&id)
+}
+
+fn run_tab(path: &Path, label: Option<&str>, command: &[String]) -> Result<()> {
+    let backend = Backend::from(config::load()?.backend);
+    let path = std::fs::canonicalize(path)
+        .with_context(|| format!("{} does not exist", path.display()))?;
+    if !path.is_dir() {
+        return Err(anyhow!("{} is not a directory", path.display()));
+    }
+    let Some(session) = backend.current_id()? else {
+        return Err(anyhow!(
+            "shirei tab must run inside a {} session",
+            backend.name()
+        ));
+    };
+    let label = match label {
+        Some(label) => label.to_string(),
+        None => path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string()),
+    };
+    let command = (!command.is_empty()).then(|| posix_shell_join(command));
+    backend.open_tab(&session, &path, &label, command.as_deref())
+}
+
+fn posix_shell_join(words: &[String]) -> String {
+    words
+        .iter()
+        .map(|word| {
+            let plain = !word.is_empty()
+                && word
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "_@%+=:,./-".contains(c));
+            if plain {
+                word.clone()
+            } else {
+                format!("'{}'", word.replace('\'', r"'\''"))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 #[derive(Debug, Clone)]
@@ -2592,4 +2651,18 @@ fn run_worktrees_scan() -> Result<()> {
         eprintln!("warn: {} -> {}", repo.display(), err);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn posix_shell_join_quotes_only_words_that_need_it() {
+        let words = ["pi", "--name", "ABC-1 fix", "it's", ""].map(String::from);
+        assert_eq!(
+            posix_shell_join(&words),
+            r#"pi --name 'ABC-1 fix' 'it'\''s' ''"#
+        );
+    }
 }
