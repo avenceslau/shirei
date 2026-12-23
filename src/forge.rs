@@ -528,6 +528,47 @@ pub fn find_open_review(
     }
 }
 
+/// Branches of the latest reviews the authenticated user merged.
+pub fn recently_merged_branches(worktree: &Path, remote: &str) -> Result<Vec<String>> {
+    let target = review_target(worktree, remote)?;
+    let (program, branch_field, args) = match target.kind {
+        ForgeKind::GitHub => (
+            "gh",
+            "headRefName",
+            "pr list --author @me --state merged --limit 50 --json headRefName",
+        ),
+        ForgeKind::GitLab => (
+            "glab",
+            "source_branch",
+            "mr list --author=@me --merged --order merged_at --per-page 50 --output json",
+        ),
+        ForgeKind::Unknown => unreachable!(),
+    };
+    let output = Command::new(program)
+        .args(args.split(' '))
+        .args(["--repo", &target.repository])
+        .current_dir(worktree)
+        .env("GH_PROMPT_DISABLED", "1")
+        .env("GLAB_NO_PROMPT", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null())
+        .output()
+        .with_context(|| format!("failed to run {program}"))?;
+    if !output.status.success() {
+        return Err(anyhow!(
+            "{program} could not list merged reviews: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    let reviews: Vec<serde_json::Value> = serde_json::from_slice(&output.stdout)
+        .with_context(|| format!("parse merged reviews from {program}"))?;
+    Ok(reviews
+        .iter()
+        .filter_map(|review| review[branch_field].as_str())
+        .map(str::to_string)
+        .collect())
+}
+
 pub fn ensure_review(request: ReviewRequest<'_>) -> Result<EnsureReviewOutcome> {
     let target = review_target(request.worktree, request.remote)?;
     match target.kind {

@@ -132,6 +132,23 @@ pub fn load() -> Result<State> {
     Ok(state)
 }
 
+/// Change the state as it is now, not as an earlier `load` saw it. Commands that
+/// run for minutes use this so that they keep what other commands save meanwhile.
+pub fn update(change: impl FnOnce(&mut State)) -> Result<()> {
+    let directory = state_dir()?;
+    fs::create_dir_all(&directory)
+        .with_context(|| format!("create state dir {}", directory.display()))?;
+    let lock_path = directory.join("state.lock");
+    let lock =
+        fs::File::create(&lock_path).with_context(|| format!("create {}", lock_path.display()))?;
+    lock.lock()
+        .with_context(|| format!("lock {}", lock_path.display()))?;
+
+    let mut state = load()?;
+    change(&mut state);
+    save(&state)
+}
+
 pub fn save(state: &State) -> Result<()> {
     let path = state_path()?;
     if let Some(parent) = path.parent() {
@@ -139,7 +156,7 @@ pub fn save(state: &State) -> Result<()> {
             .with_context(|| format!("create state dir {}", parent.display()))?;
     }
     let bytes = serde_json::to_vec_pretty(state).context("serialize state")?;
-    let tmp = path.with_extension("json.tmp");
+    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
     fs::write(&tmp, &bytes).with_context(|| format!("write {}", tmp.display()))?;
     fs::rename(&tmp, &path).with_context(|| format!("rename into {}", path.display()))?;
     Ok(())

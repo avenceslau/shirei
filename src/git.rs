@@ -1020,7 +1020,7 @@ fn remove_failed_worktree(repo: &Path, target: &Path, created_branch: Option<&st
     }
 }
 
-fn run_git_lines(repo: &Path, args: &[&str]) -> Result<Vec<String>> {
+pub fn run_git_lines(repo: &Path, args: &[&str]) -> Result<Vec<String>> {
     let output = Command::new("git")
         .arg("-C")
         .arg(repo)
