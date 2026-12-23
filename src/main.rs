@@ -1158,6 +1158,9 @@ fn run_stack_rebase_continue(state: &mut State) -> Result<()> {
     let Some(step) = progress.steps.get(progress.current) else {
         return Err(anyhow!("stack rebase progress is out of range"));
     };
+    if step.status == RebaseStepStatus::Pending {
+        return run_rebase_progress(state);
+    }
     if !matches!(
         step.status,
         RebaseStepStatus::Conflict | RebaseStepStatus::Running
@@ -1223,6 +1226,9 @@ fn start_rebase_progress(state: &mut State, plan: &stack::RebasePlan) -> Result<
             "a stack rebase is already in progress; continue or abort it first"
         ));
     }
+    for step in &plan.steps {
+        require_clean_before_rebase(&step.worktree)?;
+    }
     let now = OffsetDateTime::now_utc();
     state.set_rebase_progress(RebaseProgress {
         version: 2,
@@ -1247,6 +1253,16 @@ fn start_rebase_progress(state: &mut State, plan: &stack::RebasePlan) -> Result<
         updated: now,
     });
     state::save(state)
+}
+
+fn require_clean_before_rebase(worktree: &Path) -> Result<()> {
+    if !git::worktree_is_clean(worktree)? {
+        return Err(anyhow!(
+            "worktree is not clean before rebase: {}",
+            worktree.display()
+        ));
+    }
+    Ok(())
 }
 
 fn run_rebase_progress(state: &mut State) -> Result<()> {
@@ -1278,12 +1294,7 @@ fn run_rebase_progress(state: &mut State) -> Result<()> {
             .ok_or_else(|| anyhow!("rebase progress is missing old-base for {}", step.branch))?;
         let onto_oid = expected_rebase_onto_oid(&progress)?;
         validate_rebase_step_worktree(&progress, &step, false)?;
-        if !git::worktree_is_clean(&step.worktree)? {
-            return Err(anyhow!(
-                "worktree is not clean before rebase: {}",
-                step.worktree.display()
-            ));
-        }
+        require_clean_before_rebase(&step.worktree)?;
         let current_head_oid = git::head_oid(&step.worktree)?;
         if current_head_oid != before_head_oid {
             return Err(anyhow!(

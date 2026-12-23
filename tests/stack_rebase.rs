@@ -499,3 +499,114 @@ fn continue_refuses_when_a_completed_parent_branch_moves() {
         stack.heads_before[1]
     );
 }
+
+#[test]
+fn rebase_onto_the_remote_trunk_ignores_a_stale_local_trunk() {
+    let stack = setup_stack(false, false);
+    let repo_arg = stack.repo.to_string_lossy().to_string();
+    let shirei = |args: &[&str]| {
+        let output = run_shirei(&stack, &[args, &["--repo", &repo_arg]].concat());
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).to_string()
+    };
+
+    shirei(&["stack", "rebase", "--branch", "feat/a"]);
+    commit_file(&stack.repo, "main.txt", "newer\n", "main advances again");
+    git(&stack.repo, &["remote", "add", "origin", &repo_arg]);
+    git(
+        &stack.repo,
+        &["update-ref", "refs/remotes/origin/main", "HEAD"],
+    );
+    git(&stack.repo, &["reset", "--hard", &stack.main_before]);
+    shirei(&["stack", "untrack", "feat/a"]);
+    shirei(&["stack", "track", "feat/a", "--base", "main"]);
+
+    let head_before = git(&stack.repo, &["rev-parse", "feat/a"]);
+    shirei(&["stack", "rebase", "--branch", "feat/a"]);
+    assert_eq!(git(&stack.repo, &["rev-parse", "feat/a"]), head_before);
+
+    let onto_remote = [
+        "stack",
+        "rebase",
+        "--branch",
+        "feat/a",
+        "--onto",
+        "origin/main",
+    ];
+    let preview = shirei(&[&onto_remote[..], &["--dry-run"]].concat());
+    assert!(
+        preview.contains(&format!("old-base={}", stack.main_after)),
+        "{preview}"
+    );
+
+    shirei(&onto_remote);
+    assert_eq!(
+        git(&stack.repo, &["log", "--format=%s", "origin/main..feat/a"]),
+        "A"
+    );
+}
+
+#[test]
+fn a_dirty_child_worktree_stops_the_rebase_before_any_branch_moves() {
+    let stack = setup_stack(false, false);
+    let repo_arg = stack.repo.to_string_lossy().to_string();
+    let args = ["stack", "rebase", "--branch", "feat/c", "--repo", &repo_arg];
+    let untracked = stack.worktrees[1].join("untracked.txt");
+    fs::write(&untracked, "dirty\n").unwrap();
+
+    let refused = run_shirei(&stack, &args);
+    assert!(!refused.status.success());
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        stderr.contains(&format!(
+            "worktree is not clean before rebase: {}",
+            stack.worktrees[1].display()
+        )),
+        "{stderr}"
+    );
+    assert_eq!(
+        git(&stack.worktrees[0], &["rev-parse", "HEAD"]),
+        stack.heads_before[0]
+    );
+
+    fs::remove_file(&untracked).unwrap();
+    let retried = run_shirei(&stack, &args);
+    assert!(
+        retried.status.success(),
+        "{}",
+        String::from_utf8_lossy(&retried.stderr)
+    );
+}
+
+#[test]
+fn continue_runs_a_step_that_stopped_on_a_dirty_worktree() {
+    let stack = setup_stack(true, false);
+    let repo_arg = stack.repo.to_string_lossy().to_string();
+    let started = run_shirei(
+        &stack,
+        &["stack", "rebase", "--branch", "feat/c", "--repo", &repo_arg],
+    );
+    assert!(String::from_utf8_lossy(&started.stdout).contains("status=conflict branch=feat/a"));
+
+    fs::write(stack.worktrees[0].join("README.md"), "resolved\n").unwrap();
+    git(&stack.worktrees[0], &["add", "README.md"]);
+    let untracked = stack.worktrees[1].join("untracked.txt");
+    fs::write(&untracked, "dirty\n").unwrap();
+    let stopped = run_shirei(&stack, &["stack", "rebase", "--continue"]);
+    assert!(
+        String::from_utf8_lossy(&stopped.stderr).contains("worktree is not clean before rebase")
+    );
+
+    fs::remove_file(&untracked).unwrap();
+    let resumed = run_shirei(&stack, &["stack", "rebase", "--continue"]);
+    assert!(
+        resumed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&resumed.stderr)
+    );
+    assert!(String::from_utf8_lossy(&resumed.stdout).contains("completed stack rebase for feat/c"));
+}

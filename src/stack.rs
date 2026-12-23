@@ -240,10 +240,16 @@ pub fn plan_rebase(
         });
     }
     let root = steps
-        .first()
+        .first_mut()
         .ok_or_else(|| anyhow!("stack rebase plan is empty"))?;
     let root_target = onto.unwrap_or(&root.base);
     let root_onto_oid = crate::git::rev_parse_commit(repo, root_target)?;
+    // A local trunk behind its remote gives an older base, and rebasing from it
+    // would replay commits that the remote trunk already has.
+    let root_fork_point = crate::git::merge_base(&root.worktree, &root.branch, &root_onto_oid)?;
+    if crate::git::is_ancestor(&root.worktree, &root.old_base_oid, &root_fork_point)? {
+        root.old_base_oid = root_fork_point;
+    }
     Ok(RebasePlan {
         repo: canonical_repo,
         leaf,
