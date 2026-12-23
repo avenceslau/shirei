@@ -353,7 +353,9 @@ shirei worktrees prune --merged --yes [PATH...]
 A branch counts as merged when its HEAD is in a remote default branch or in a
 merged PR or MR. Dirty, unmerged, detached, primary, and current-directory
 worktrees are skipped with a reason, and so are locked worktrees, those a process
-or terminal tab works in, and those with another repository cloned inside. `shirei worktrees prune --missing` drops
+or terminal tab works in, and those with another repository cloned inside. One
+with an ignored file outside generated directories, such as `.dev.vars` or test
+results, is skipped too, unless `disposable_ignored_paths` matches the file. `shirei worktrees prune --missing` drops
 registry entries whose directories are gone and deletes nothing on disk.
 
 `shirei pr create` and `shirei stack submit` also remove the repository's
@@ -460,6 +462,7 @@ worktree_root = "~/.local/share/shirei/worktrees"
 worktree_exclude_prefixes = ["~/Library/Caches"]
 run_install_on_create = true
 checkout_exclude = [".dev.vars*", ".env*"]
+disposable_ignored_paths = ["docs/reference/*.md"]
 
 [review]
 private_hosts = ["gitlab.example.com"]
@@ -483,6 +486,7 @@ Settings:
 | `worktree_root` | Parent directory for worktrees created by `shirei branch`. |
 | `worktree_exclude_prefixes` | Paths ignored by `shirei worktrees scan`. |
 | `run_install_on_create` | Run a detected install/build command when a worktree is created. |
+| `disposable_ignored_paths` | Git glob pathspecs of ignored files, such as generated docs, that `shirei worktrees prune --merged` may delete with a worktree. `**/name/**` matches everything in directories called `name`. |
 | `checkout_exclude` | gitignore-style patterns never written to new worktrees, through a non-cone sparse checkout. Useful when a sandbox refuses to write files such as `.dev.vars.example`. |
 | `review.private_hosts` | Forge hosts whose reviews are private. Reviews on other hosts are checked against `review.public_denylist`. |
 | `review.public_denylist` | Internal names rejected in review titles and bodies on public hosts (default empty). |

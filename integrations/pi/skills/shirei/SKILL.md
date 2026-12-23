@@ -227,7 +227,7 @@ Remote branches are never deleted. The primary worktree is always refused. If br
 
 Never invoke the interactive prune unattended or pipe an automatic confirmation into it. Require explicit user intent and an interactive terminal.
 
-When the user asks to clean up worktrees, use the non-interactive form instead: run `shirei worktrees prune --merged [PATH...]` first, show the `would remove` and `skip` lines, then rerun with `--yes` after the user agrees. It only deletes clean worktrees whose HEAD is in a remote default branch or a merged review, and never the primary or current worktree, a locked one, or one a process or tab works in. A branch without commits of its own counts as merged; `--idle-days N` keeps recently used worktrees. `shirei worktrees prune --missing` drops registry entries for deleted directories without touching the disk.
+When the user asks to clean up worktrees, use the non-interactive form instead: run `shirei worktrees prune --merged [PATH...]` first, show the `would remove` and `skip` lines, then rerun with `--yes` after the user agrees. It only deletes clean worktrees whose HEAD is in a remote default branch or a merged review, and never the primary or current worktree, a locked one, one a process or tab works in, or one with ignored files that no build writes, such as `.dev.vars` (`disposable_ignored_paths` in the config lists exceptions). A branch without commits of its own counts as merged; `--idle-days N` keeps recently used worktrees. `shirei worktrees prune --missing` drops registry entries for deleted directories without touching the disk.
 
 ### Rebuild the registry
 
