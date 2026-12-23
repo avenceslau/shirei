@@ -17,6 +17,8 @@ No daemon, no database, no network. State is one JSON file under
 - `src/session.rs` — backend-neutral session model and backend dispatch
 - `src/git.rs` — `repo_root`, `list_branches`, `create_worktree`
   (shells out to `git`)
+- `src/cleanup.rs` — whether a worktree is in use or idle, and its generated
+  directories
 - `src/state.rs` — JSON state load/save, MRU touch, worktree dedup,
   dead-worktree prune
 - `src/config.rs` — TOML config load + tilde expansion

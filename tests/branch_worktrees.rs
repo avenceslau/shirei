@@ -6,6 +6,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use tempfile::TempDir;
+use time::OffsetDateTime;
 
 struct Repo {
     _temp: TempDir,
@@ -604,4 +605,223 @@ fn worktrees_add_registers_one_worktree_created_with_git() {
     let refused = run_shirei(&repo, &repo.main, &["worktrees", "add", &main_arg]);
     assert!(!refused.status.success());
     assert!(String::from_utf8_lossy(&refused.stderr).contains("main checkout"));
+}
+
+/// Makes the main checkout its own `origin`, with `main` as the default branch.
+fn publish_main(repo: &Repo) {
+    let main_arg = repo.main.to_string_lossy().to_string();
+    git(&repo.main, &["remote", "add", "origin", &main_arg]);
+    git(
+        &repo.main,
+        &["update-ref", "refs/remotes/origin/main", "main"],
+    );
+    git(
+        &repo.main,
+        &[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/main",
+        ],
+    );
+}
+
+fn new_worktree(repo: &Repo, branch: &str) -> PathBuf {
+    let stdout = assert_success(&run_shirei(
+        repo,
+        &repo.main,
+        &["branch", branch, "--base", "main", "--print-path"],
+    ));
+    PathBuf::from(stdout.trim())
+}
+
+/// Dates every file and reflog entry of the worktree ten days back.
+fn make_idle(worktree: &Path) {
+    let git_directory = git(worktree, &["rev-parse", "--absolute-git-dir"]);
+    let reflog_path = Path::new(git_directory.trim()).join("logs/HEAD");
+    let reflog = fs::read_to_string(&reflog_path).unwrap();
+    let ten_days_ago = OffsetDateTime::now_utc() - time::Duration::days(10);
+    let dated: String = reflog
+        .lines()
+        .map(|entry| {
+            let (author, rest) = entry.split_once("> ").unwrap();
+            let (_, message) = rest.split_once(' ').unwrap();
+            format!("{author}> {} {message}\n", ten_days_ago.unix_timestamp())
+        })
+        .collect();
+    // Leaves the file itself with the current time, as `git gc` does.
+    fs::write(&reflog_path, dated).unwrap();
+
+    let status = Command::new("find")
+        .arg(worktree)
+        .args(["-exec", "touch", "-h", "-t"])
+        .arg(format!(
+            "{:04}{:02}{:02}0000",
+            ten_days_ago.year(),
+            u8::from(ten_days_ago.month()),
+            ten_days_ago.day()
+        ))
+        .args(["{}", "+"])
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
+#[test]
+fn prune_merged_keeps_worktrees_that_are_new_in_use_or_locked() {
+    let repo = setup();
+    publish_main(&repo);
+    fs::write(repo.main.join(".git/info/exclude"), "target\n").unwrap();
+    let [new, in_use, locked, with_clone, idle] =
+        ["new", "in-use", "locked", "with-clone", "idle"].map(|name| new_worktree(&repo, name));
+    fs::create_dir_all(with_clone.join("target/clone/.git")).unwrap();
+    for worktree in [&in_use, &locked, &with_clone, &idle] {
+        make_idle(worktree);
+    }
+    git(&repo.main, &["worktree", "lock", &locked.to_string_lossy()]);
+    let mut shell = Command::new("sleep")
+        .arg("60")
+        .current_dir(&in_use)
+        .spawn()
+        .unwrap();
+
+    let output = run_shirei(
+        &repo,
+        &repo.main,
+        &[
+            "worktrees",
+            "prune",
+            "--merged",
+            "--idle-days",
+            "1",
+            "--yes",
+        ],
+    );
+    shell.kill().unwrap();
+    shell.wait().unwrap();
+    let removed = assert_success(&output);
+
+    for (worktree, reason) in [
+        (&new, "recent-activity"),
+        (&in_use, "in-use"),
+        (&locked, "locked"),
+        (&with_clone, "nested-repository"),
+    ] {
+        assert!(
+            removed.contains(&format!("skip {}\treason={reason}\n", worktree.display())),
+            "{removed}"
+        );
+        assert!(worktree.is_dir());
+    }
+    assert!(!idle.exists());
+}
+
+#[test]
+fn prune_merged_keeps_what_other_commands_save_while_it_runs() {
+    let repo = setup();
+    publish_main(&repo);
+    let worktree = new_worktree(&repo, "merged");
+    // Runs between the first read of the state and the deletion.
+    executable(
+        &repo.bin.join("lsof"),
+        "#!/bin/sh\nsed -i.bak 's/\"stack_branches\": \\[\\]/\"stack_branches\": [{\"repo\":\"\\/r\",\"branch\":\"b\",\"base\":\"main\",\"created\":\"2026-01-01T00:00:00Z\",\"updated\":\"2026-01-01T00:00:00Z\"}]/' \"$SHIREI_STATE_DIR/state.json\"\necho p1\n",
+    );
+
+    assert_success(&run_shirei(
+        &repo,
+        &repo.main,
+        &["worktrees", "prune", "--merged", "--yes"],
+    ));
+
+    assert!(!worktree.exists());
+    let state = read_state(&repo);
+    assert_eq!(state["worktrees"].as_array().unwrap().len(), 0);
+    assert_eq!(state["stack_branches"][0]["branch"], "b");
+}
+
+#[test]
+fn prune_merged_keeps_a_change_made_after_its_clean_check() {
+    let repo = setup();
+    publish_main(&repo);
+    let worktree = new_worktree(&repo, "merged");
+    // The second call comes after the worktree was found clean.
+    executable(
+        &repo.bin.join("lsof"),
+        &format!(
+            "#!/bin/sh\n[ -e {0} ] && echo wip > {1}/wip.txt\ntouch {0}\necho p1\n",
+            repo.root.join("called").display(),
+            worktree.display()
+        ),
+    );
+
+    let output = run_shirei(
+        &repo,
+        &repo.main,
+        &["worktrees", "prune", "--merged", "--yes"],
+    );
+
+    assert!(!output.status.success());
+    assert!(worktree.join("wip.txt").exists());
+    assert!(git(&repo.main, &["branch"]).contains("merged"));
+}
+
+#[test]
+fn strip_deletes_only_ignored_generated_directories_of_idle_worktrees() {
+    let repo = setup();
+    fs::write(
+        repo.main.join(".gitignore"),
+        "node_modules\ntarget\nresults\nnotes.local\n",
+    )
+    .unwrap();
+    fs::create_dir(repo.main.join("dist")).unwrap();
+    fs::write(repo.main.join("dist/tracked.js"), "tracked\n").unwrap();
+    git(&repo.main, &["add", "-A"]);
+    git(&repo.main, &["commit", "-m", "generated directories"]);
+    let [active, idle] = ["active", "idle"].map(|name| new_worktree(&repo, name));
+    for worktree in [&active, &idle] {
+        for directory in [
+            "node_modules/a",
+            "packages/b/target",
+            "results/node_modules",
+        ] {
+            fs::create_dir_all(worktree.join(directory)).unwrap();
+            fs::write(worktree.join(directory).join("file"), "x").unwrap();
+        }
+        fs::create_dir_all(worktree.join("packages/c/target/clone/.git")).unwrap();
+        fs::write(worktree.join("notes.local"), "notes\n").unwrap();
+        fs::write(worktree.join("uncommitted.txt"), "wip\n").unwrap();
+        make_idle(worktree);
+    }
+    fs::write(active.join("uncommitted.txt"), "more wip\n").unwrap();
+
+    let preview = assert_success(&run_shirei(&repo, &repo.main, &["worktrees", "strip"]));
+    assert!(
+        preview.contains(&format!(
+            "would strip {}\tdirectories=node_modules,packages/b/target\n",
+            idle.display()
+        )),
+        "{preview}"
+    );
+    assert!(preview.contains(&format!(
+        "skip {}\treason=recent-activity\n",
+        active.display()
+    )));
+    assert!(idle.join("node_modules/a/file").exists());
+
+    assert_success(&run_shirei(
+        &repo,
+        &repo.main,
+        &["worktrees", "strip", "--yes"],
+    ));
+    assert!(!idle.join("node_modules").exists());
+    assert!(!idle.join("packages/b/target").exists());
+    for kept in [
+        "packages/c/target/clone/.git",
+        "results/node_modules/file",
+        "notes.local",
+        "uncommitted.txt",
+        "dist/tracked.js",
+    ] {
+        assert!(idle.join(kept).exists(), "{kept}");
+    }
+    assert!(active.join("node_modules/a/file").exists());
 }

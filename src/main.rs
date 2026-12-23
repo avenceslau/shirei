@@ -1,3 +1,4 @@
+mod cleanup;
 mod config;
 mod forge;
 mod git;
@@ -15,8 +16,10 @@ use anyhow::{anyhow, Context, Result};
 use clap::{CommandFactory, Parser, Subcommand};
 use clap_complete::Shell;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 use time::OffsetDateTime;
 
+use crate::cleanup::PathsInUse;
 use crate::config::{expand_tilde, Config};
 use crate::picker::{Row, Target};
 use crate::session::Backend;
@@ -265,8 +268,30 @@ enum WorktreesCmd {
         /// Delete instead of printing what --merged would remove.
         #[arg(long = "yes", requires = "merged")]
         yes: bool,
+        /// Keep worktrees with a commit, checkout, or file change in the last
+        /// N days. A branch without commits of its own counts as merged, so
+        /// scheduled runs need this to keep worktrees that were just created.
+        #[arg(
+            long = "idle-days",
+            value_name = "N",
+            requires = "merged",
+            default_value_t = 0
+        )]
+        idle_days: u32,
         /// Limit --merged to these tracked worktrees.
         #[arg(requires = "merged")]
+        paths: Vec<PathBuf>,
+    },
+    /// Delete generated directories such as node_modules and target from idle
+    /// worktrees, and keep the worktrees. Prints what would be deleted unless --yes.
+    Strip {
+        /// Keep worktrees with a commit, checkout, or file change in the last N days.
+        #[arg(long = "idle-days", value_name = "N", default_value_t = 7)]
+        idle_days: u32,
+        /// Delete instead of printing what would be deleted.
+        #[arg(long = "yes")]
+        yes: bool,
+        /// Limit to these tracked worktrees.
         paths: Vec<PathBuf>,
     },
     /// Walk configured roots and known repos, rebuild the worktree registry.
@@ -306,16 +331,22 @@ fn main() -> Result<()> {
                 missing,
                 merged,
                 yes,
+                idle_days,
                 paths,
             }) => {
                 if missing {
                     run_worktrees_prune_missing()
                 } else if merged {
-                    run_worktrees_prune_merged(yes, &paths)
+                    run_worktrees_prune_merged(yes, days(idle_days), &paths)
                 } else {
                     run_worktrees_prune()
                 }
             }
+            Some(WorktreesCmd::Strip {
+                idle_days,
+                yes,
+                paths,
+            }) => run_worktrees_strip(yes, days(idle_days), &paths),
             Some(WorktreesCmd::Scan) => run_worktrees_scan(),
             Some(WorktreesCmd::Add { path }) => run_worktrees_add(&path),
             None => run_worktrees_list(),
@@ -367,6 +398,10 @@ fn main() -> Result<()> {
             ),
         },
     }
+}
+
+fn days(count: u32) -> Duration {
+    Duration::from_secs(u64::from(count) * 24 * 60 * 60)
 }
 
 fn run_capabilities(json: bool) -> Result<()> {
@@ -1543,6 +1578,7 @@ fn run_pr(action: PrCmd) -> Result<()> {
         outcome.url().unwrap_or("-")
     );
     if stack_reviews.is_empty() {
+        remove_recently_merged_worktrees(&stack_repo, &remote);
         return Ok(());
     }
 
@@ -1571,7 +1607,9 @@ fn run_pr(action: PrCmd) -> Result<()> {
             stored.review_url = item.url.clone();
         }
     }
-    state::save(&state)
+    state::save(&state)?;
+    remove_recently_merged_worktrees(&stack_repo, &remote);
+    Ok(())
 }
 
 /// Rejects a body with more prose words than the budget for the size of the
@@ -1819,6 +1857,7 @@ fn run_stack_submit(
             review.url.unwrap_or_else(|| "-".to_string())
         );
     }
+    remove_recently_merged_worktrees(&repo, &remote);
     Ok(())
 }
 
@@ -2127,10 +2166,10 @@ fn run_worktrees_unfinished() -> Result<()> {
 /// Permanently delete a tracked worktree's directory, Git worktree metadata,
 /// local branch, and Shirei entries. The primary worktree is always refused.
 fn delete_tracked_worktree(
-    state: &mut State,
     worktree: &Worktree,
     repo_path: &Path,
     fallback_branch: Option<String>,
+    discard_changes: bool,
 ) -> Result<()> {
     let canonical_worktree =
         std::fs::canonicalize(&worktree.path).unwrap_or_else(|_| worktree.path.clone());
@@ -2142,7 +2181,7 @@ fn delete_tracked_worktree(
         return Err(anyhow!("refusing to remove the primary worktree"));
     }
     match &git_ref {
-        Some(item) => git::remove_worktree(repo_path, &item.path)?,
+        Some(item) => git::remove_worktree(repo_path, &item.path, discard_changes)?,
         None if worktree.path.exists() => {
             return Err(anyhow!("directory is not registered as a Git worktree"));
         }
@@ -2153,37 +2192,38 @@ fn delete_tracked_worktree(
     if let Some(branch_name) = branch.as_deref() {
         if let Err(error) = git::delete_local_branch(repo_path, branch_name) {
             // Keep a retryable entry now that the directory is gone.
-            if let Some(item) = state
-                .worktrees
-                .iter_mut()
-                .find(|item| item.path == worktree.path)
-            {
-                item.repo = repo_path.to_path_buf();
-                item.branch = branch_name.to_string();
-            }
-            state.recent.retain(|item| item.path != worktree.path);
-            state::save(state)?;
+            state::update(|state| {
+                if let Some(item) = state
+                    .worktrees
+                    .iter_mut()
+                    .find(|item| item.path == worktree.path)
+                {
+                    item.repo = repo_path.to_path_buf();
+                    item.branch = branch_name.to_string();
+                }
+                state.recent.retain(|item| item.path != worktree.path);
+            })?;
             return Err(error);
         }
-        state.untrack_stack_branch(repo_path, branch_name);
     }
 
-    state.worktrees.retain(|item| item.path != worktree.path);
-    state.recent.retain(|item| item.path != worktree.path);
-    state::save(state)
+    state::update(|state| {
+        if let Some(branch_name) = branch.as_deref() {
+            state.untrack_stack_branch(repo_path, branch_name);
+        }
+        state.worktrees.retain(|item| item.path != worktree.path);
+        state.recent.retain(|item| item.path != worktree.path);
+    })
 }
 
-fn run_worktrees_prune_merged(yes: bool, paths: &[PathBuf]) -> Result<()> {
-    let mut state = state::load()?;
+/// The tracked worktrees at `paths`, or all of them without paths, by path.
+fn select_tracked_worktrees(paths: &[PathBuf]) -> Result<Vec<Worktree>> {
+    let tracked = state::load()?.worktrees;
     let mut selected = Vec::new();
-    if paths.is_empty() {
-        selected = state.worktrees.clone();
-    }
     for path in paths {
         let canonical_path = std::fs::canonicalize(path)
             .with_context(|| format!("resolve worktree path {}", path.display()))?;
-        let tracked = state
-            .worktrees
+        let worktree = tracked
             .iter()
             .find(|worktree| {
                 std::fs::canonicalize(&worktree.path).ok().as_ref() == Some(&canonical_path)
@@ -2195,70 +2235,166 @@ fn run_worktrees_prune_merged(yes: bool, paths: &[PathBuf]) -> Result<()> {
                     path.display()
                 )
             })?;
-        selected.push(tracked.clone());
+        selected.push(worktree.clone());
+    }
+    if paths.is_empty() {
+        selected = tracked;
     }
     selected.sort_by(|left, right| left.path.cmp(&right.path));
+    Ok(selected)
+}
 
-    let cwd = std::env::current_dir().context("could not read cwd")?;
-    let mut removable = Vec::new();
-    for worktree in selected {
-        match merged_worktree_branch(&worktree, &cwd) {
-            Ok(branch) => removable.push((worktree, branch)),
-            Err(reason) => println!("skip {}\treason={reason}", worktree.path.display()),
+fn run_worktrees_prune_merged(yes: bool, idle_for: Duration, paths: &[PathBuf]) -> Result<()> {
+    let in_use = PathsInUse::read()?;
+    let mut removable = 0usize;
+    let mut failures = 0usize;
+    for worktree in select_tracked_worktrees(paths)? {
+        let path = worktree.path.display();
+        let branch = match merged_worktree_branch(&worktree, &in_use, idle_for) {
+            Ok(branch) => branch,
+            Err(reason) => {
+                println!("skip {path}\treason={reason}");
+                continue;
+            }
+        };
+        if !yes {
+            println!("would remove {path}\tbranch={branch}");
+            removable += 1;
+            continue;
+        }
+        match delete_unused_worktree(&worktree, &branch) {
+            Ok(true) => println!("removed {path}\tbranch={branch}"),
+            Ok(false) => println!("skip {path}\treason=in-use"),
+            Err(error) => {
+                eprintln!("warn: {path}: {error:#}");
+                failures += 1;
+            }
         }
     }
 
     if !yes {
-        for (worktree, branch) in &removable {
-            println!("would remove {}\tbranch={branch}", worktree.path.display());
-        }
-        println!(
-            "dry run: pass --yes to delete {} worktree(s) and their local branches",
-            removable.len()
-        );
-        return Ok(());
+        println!("dry run: pass --yes to delete {removable} worktree(s) and their local branches");
     }
-
-    let mut failures = Vec::new();
-    for (worktree, branch) in removable {
-        let repo_path = worktree.repo.clone();
-        match delete_tracked_worktree(&mut state, &worktree, &repo_path, Some(branch.clone())) {
-            Ok(()) => println!("removed {}\tbranch={branch}", worktree.path.display()),
-            Err(error) => failures.push(format!("{}: {error:#}", worktree.path.display())),
-        }
-    }
-    for failure in &failures {
-        eprintln!("warn: {failure}");
-    }
-    if !failures.is_empty() {
-        return Err(anyhow!(
-            "failed to fully remove {} worktree(s)",
-            failures.len()
-        ));
+    if failures > 0 {
+        return Err(anyhow!("failed to fully remove {failures} worktree(s)"));
     }
     Ok(())
 }
 
-/// The branch of a worktree that is safe to delete: clean, not the primary or
-/// current worktree, and merged into a remote default branch or through a
-/// merged review. Otherwise the reason it is kept.
-fn merged_worktree_branch(worktree: &Worktree, cwd: &Path) -> std::result::Result<String, String> {
+/// Removes the repository's worktrees whose reviews were merged lately. The
+/// review commands run this when they are done, so a failure is only a warning.
+fn remove_recently_merged_worktrees(repo: &Path, remote: &str) {
+    if let Err(error) = try_remove_recently_merged_worktrees(repo, remote) {
+        eprintln!("warn: could not remove merged worktrees: {error:#}");
+    }
+}
+
+fn try_remove_recently_merged_worktrees(repo: &Path, remote: &str) -> Result<()> {
+    let merged = forge::recently_merged_branches(repo, remote)?;
+    let candidates: Vec<Worktree> = state::load()?
+        .worktrees
+        .into_iter()
+        .filter(|worktree| {
+            worktree.repo == repo && merged.contains(&worktree.branch) && worktree.path.is_dir()
+        })
+        .collect();
+    if candidates.is_empty() {
+        return Ok(());
+    }
+
+    let in_use = PathsInUse::read()?;
+    for worktree in candidates {
+        let Ok(branch) = merged_worktree_branch(&worktree, &in_use, days(1)) else {
+            continue;
+        };
+        if delete_unused_worktree(&worktree, &branch)? {
+            println!(
+                "removed merged worktree {}\tbranch={branch}",
+                worktree.path.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Deletes the worktree unless a process started using it since the caller
+/// checked: checking the reviews of many worktrees takes minutes.
+fn delete_unused_worktree(worktree: &Worktree, branch: &str) -> Result<bool> {
+    if is_in_use(worktree, &PathsInUse::read()?) {
+        return Ok(false);
+    }
+    delete_tracked_worktree(worktree, &worktree.repo, Some(branch.to_string()), false)?;
+    Ok(true)
+}
+
+fn is_in_use(worktree: &Worktree, in_use: &PathsInUse) -> bool {
+    std::fs::canonicalize(&worktree.path).is_ok_and(|path| in_use.any_inside(&path))
+}
+
+/// Checks that this is a linked worktree that no process uses and nobody
+/// locked. Otherwise the reason to leave it alone.
+fn require_unused_linked_worktree(
+    worktree: &Worktree,
+    in_use: &PathsInUse,
+) -> std::result::Result<(), String> {
     if !worktree.path.is_dir() {
         return Err("missing (see --missing)".to_string());
     }
     let canonical_path =
         std::fs::canonicalize(&worktree.path).map_err(|error| format!("unreadable: {error}"))?;
+    let cwd = std::env::current_dir().map_err(|error| format!("unreadable cwd: {error}"))?;
     if cwd.starts_with(&canonical_path) {
         return Err("current-directory".to_string());
     }
-    let git_refs = git::list_worktrees(&worktree.repo).map_err(|error| error.to_string())?;
-    let git_ref = git_refs
-        .into_iter()
-        .find(|item| std::fs::canonicalize(&item.path).ok().as_ref() == Some(&canonical_path))
-        .ok_or_else(|| "not-a-git-worktree".to_string())?;
-    if git_ref.is_main {
+    if in_use.any_inside(&canonical_path) {
+        return Err("in-use".to_string());
+    }
+
+    // `git worktree list` reads every worktree of the repository, which takes
+    // minutes when it runs once for each of hundreds.
+    let git_paths = git::run_git_lines(
+        &worktree.path,
+        &[
+            "rev-parse",
+            "--path-format=absolute",
+            "--show-toplevel",
+            "--git-dir",
+            "--git-common-dir",
+        ],
+    )
+    .map_err(|error| format!("inspection-error: {error}"))?;
+    let [top_level, git_directory, common_directory] = git_paths.as_slice() else {
+        return Err("not-a-git-worktree".to_string());
+    };
+    if std::fs::canonicalize(top_level).ok().as_ref() != Some(&canonical_path) {
+        return Err("not-a-git-worktree".to_string());
+    }
+    if git_directory == common_directory {
         return Err("primary".to_string());
     }
+    if Path::new(git_directory).join("locked").exists() {
+        return Err("locked".to_string());
+    }
+    Ok(())
+}
+
+fn require_idle(worktree: &Path, idle_for: Duration) -> std::result::Result<(), String> {
+    match cleanup::is_idle_for(worktree, idle_for) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err("recent-activity".to_string()),
+        Err(error) => Err(format!("activity-unknown: {error:#}")),
+    }
+}
+
+/// The branch of a worktree that is safe to delete: clean, unused, idle, not
+/// the primary or current worktree, and merged into a remote default branch or
+/// through a merged review. Otherwise the reason it is kept.
+fn merged_worktree_branch(
+    worktree: &Worktree,
+    in_use: &PathsInUse,
+    idle_for: Duration,
+) -> std::result::Result<String, String> {
+    require_unused_linked_worktree(worktree, in_use)?;
 
     let status = git::inspect_worktree(&worktree.path)
         .map_err(|error| format!("inspection-error: {error}"))?;
@@ -2268,30 +2404,100 @@ fn merged_worktree_branch(worktree: &Worktree, cwd: &Path) -> std::result::Resul
     let Some(branch) = status.branch else {
         return Err("detached".to_string());
     };
-    if status.merge == git::MergeStatus::Merged {
-        return Ok(branch);
+    if !idle_for.is_zero() {
+        require_idle(&worktree.path, idle_for)?;
     }
-    match forge::review_status(&worktree.path, &branch) {
-        forge::ReviewStatus::Merged => Ok(branch),
-        forge::ReviewStatus::Open => Err("open-review".to_string()),
-        forge::ReviewStatus::Unknown(_) if status.merge == git::MergeStatus::Unknown => {
-            Err("merge-unknown".to_string())
+    if status.merge != git::MergeStatus::Merged {
+        match forge::review_status(&worktree.path, &branch) {
+            forge::ReviewStatus::Merged => {}
+            forge::ReviewStatus::Open => return Err("open-review".to_string()),
+            forge::ReviewStatus::Unknown(_) if status.merge == git::MergeStatus::Unknown => {
+                return Err("merge-unknown".to_string());
+            }
+            _ => return Err("unmerged".to_string()),
         }
-        _ => Err("unmerged".to_string()),
+    }
+    match cleanup::holds_nested_repository(&worktree.path) {
+        Ok(false) => Ok(branch),
+        Ok(true) => Err("nested-repository".to_string()),
+        Err(error) => Err(format!("inspection-error: {error:#}")),
     }
 }
 
+fn run_worktrees_strip(yes: bool, idle_for: Duration, paths: &[PathBuf]) -> Result<()> {
+    let in_use = PathsInUse::read()?;
+    let mut stripped = 0usize;
+    let mut failures = 0usize;
+    for worktree in select_tracked_worktrees(paths)? {
+        let path = worktree.path.display();
+        let directories = match strippable_directories(&worktree, &in_use, idle_for) {
+            Ok(directories) => directories,
+            Err(reason) => {
+                println!("skip {path}\treason={reason}");
+                continue;
+            }
+        };
+        if directories.is_empty() {
+            continue;
+        }
+
+        let names = directories
+            .iter()
+            .map(|directory| directory.display().to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        stripped += 1;
+        if !yes {
+            println!("would strip {path}\tdirectories={names}");
+            continue;
+        }
+
+        // Stripping the worktrees before this one can take minutes.
+        if is_in_use(&worktree, &PathsInUse::read()?) {
+            println!("skip {path}\treason=in-use");
+            continue;
+        }
+        println!("strip {path}\tdirectories={names}");
+        for directory in &directories {
+            if let Err(error) = std::fs::remove_dir_all(worktree.path.join(directory)) {
+                eprintln!("warn: {path}/{}: {error}", directory.display());
+                failures += 1;
+            }
+        }
+    }
+
+    if !yes {
+        println!("dry run: pass --yes to strip {stripped} worktree(s)");
+    }
+    if failures > 0 {
+        return Err(anyhow!("failed to fully delete {failures} directories"));
+    }
+    Ok(())
+}
+
+fn strippable_directories(
+    worktree: &Worktree,
+    in_use: &PathsInUse,
+    idle_for: Duration,
+) -> std::result::Result<Vec<PathBuf>, String> {
+    require_unused_linked_worktree(worktree, in_use)?;
+    require_idle(&worktree.path, idle_for)?;
+    cleanup::generated_directories(&worktree.path).map_err(|error| format!("{error:#}"))
+}
+
 fn run_worktrees_prune_missing() -> Result<()> {
-    let mut state = state::load()?;
-    let (missing, present): (Vec<Worktree>, Vec<Worktree>) = state
-        .worktrees
-        .drain(..)
-        .partition(|worktree| !worktree.path.exists());
-    state.worktrees = present;
-    state
-        .recent
-        .retain(|recent| !missing.iter().any(|worktree| worktree.path == recent.path));
-    state::save(&state)?;
+    let mut missing: Vec<Worktree> = Vec::new();
+    state::update(|state| {
+        let present;
+        (missing, present) = state
+            .worktrees
+            .drain(..)
+            .partition(|worktree| !worktree.path.exists());
+        state.worktrees = present;
+        state
+            .recent
+            .retain(|recent| !missing.iter().any(|worktree| worktree.path == recent.path));
+    })?;
     for worktree in &missing {
         println!(
             "removed {}\tbranch={}\trepo={}",
@@ -2315,7 +2521,7 @@ fn run_worktrees_prune() -> Result<()> {
     use std::io::{self, Write};
     use std::process::{Command, Stdio};
 
-    let mut state = state::load()?;
+    let state = state::load()?;
     if state.worktrees.is_empty() {
         println!("(no tracked worktrees)");
         return Ok(());
@@ -2474,7 +2680,7 @@ fn run_worktrees_prune() -> Result<()> {
     let mut removed = 0usize;
     let mut failures = Vec::new();
     for (worktree, repo_path, fallback_branch, _) in selected {
-        match delete_tracked_worktree(&mut state, &worktree, &repo_path, fallback_branch) {
+        match delete_tracked_worktree(&worktree, &repo_path, fallback_branch, true) {
             Ok(()) => removed += 1,
             Err(error) => failures.push(format!("{}: {error:#}", worktree.path.display())),
         }
@@ -2545,7 +2751,7 @@ fn run_worktrees_scan() -> Result<()> {
     use std::collections::{BTreeMap, BTreeSet};
 
     let cfg = config::load()?;
-    let mut state = state::load()?;
+    let state = state::load()?;
 
     let mut sources: BTreeSet<std::path::PathBuf> = BTreeSet::new();
     for w in &state.worktrees {
@@ -2648,13 +2854,22 @@ fn run_worktrees_scan() -> Result<()> {
         kept += 1;
     }
 
-    state.worktrees = by_path.into_values().collect();
-    state::save(&state)?;
+    let known: BTreeSet<&std::path::PathBuf> = state.worktrees.iter().map(|w| &w.path).collect();
+    let indexed = by_path.len();
+    state::update(|current| {
+        // Worktrees another command registered during the scan.
+        for worktree in current.worktrees.drain(..) {
+            if !known.contains(&worktree.path) {
+                by_path.entry(worktree.path.clone()).or_insert(worktree);
+            }
+        }
+        current.worktrees = by_path.into_values().collect();
+    })?;
 
     println!(
         "scanned {} repo(s), indexed {} linked worktree(s) (excluded {} by prefix, kept {} from repos that failed to scan)",
         repos.len(),
-        state.worktrees.len(),
+        indexed,
         excluded,
         kept
     );

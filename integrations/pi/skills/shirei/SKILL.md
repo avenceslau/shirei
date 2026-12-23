@@ -22,6 +22,7 @@ When working in the Shirei source repository, read `README.md` and the relevant 
 
 | Concern | Source |
 |---|---|
+| Worktree activity and generated directories | `src/cleanup.rs` |
 | CLI flows | `src/main.rs` |
 | Configuration | `src/config.rs` |
 | State | `src/state.rs` |
@@ -56,6 +57,7 @@ Prefer installed help and source over remembered flags or stale documentation.
 | Delete worktrees | `shirei worktrees prune` | Interactive, confirmed, and destructive. |
 | Preview merged-worktree cleanup | `shirei worktrees prune --merged [PATH...]` | Read-only without `--yes`; prints `would remove` and `skip ... reason=`. |
 | Delete merged worktrees | `shirei worktrees prune --merged --yes [PATH...]` | Destructive; only clean, merged, non-primary worktrees. |
+| Free disk space in idle worktrees | `shirei worktrees strip [--idle-days N] [PATH...]` | Preview; `--yes` deletes ignored `node_modules`, `target`, `dist` and similar, and keeps the worktrees. |
 | Drop entries for deleted paths | `shirei worktrees prune --missing` | Registry only; deletes nothing on disk. |
 | Rebuild the registry | `shirei worktrees scan` | Rebuilds the registry; keeps entries of repos that fail to scan. |
 | Create standalone review | `shirei pr create [--base BASE] [--draft]` | Pushes the current branch and creates or reuses its PR/MR. |
@@ -225,7 +227,7 @@ Remote branches are never deleted. The primary worktree is always refused. If br
 
 Never invoke the interactive prune unattended or pipe an automatic confirmation into it. Require explicit user intent and an interactive terminal.
 
-When the user asks to clean up worktrees, use the non-interactive form instead: run `shirei worktrees prune --merged [PATH...]` first, show the `would remove` and `skip` lines, then rerun with `--yes` after the user agrees. It only deletes clean worktrees whose HEAD is in a remote default branch or a merged review, and never the primary or current worktree. `shirei worktrees prune --missing` drops registry entries for deleted directories without touching the disk.
+When the user asks to clean up worktrees, use the non-interactive form instead: run `shirei worktrees prune --merged [PATH...]` first, show the `would remove` and `skip` lines, then rerun with `--yes` after the user agrees. It only deletes clean worktrees whose HEAD is in a remote default branch or a merged review, and never the primary or current worktree, a locked one, or one a process or tab works in. A branch without commits of its own counts as merged; `--idle-days N` keeps recently used worktrees. `shirei worktrees prune --missing` drops registry entries for deleted directories without touching the disk.
 
 ### Rebuild the registry
 

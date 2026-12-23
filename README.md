@@ -21,6 +21,7 @@ new session in that directory.
 - `tmux`, `herdr`, or `rex`
 - `git`
 - `fzf`
+- `lsof`, for `worktrees prune --merged` and `worktrees strip`
 
 Review creation, stack submission, and unfinished-worktree detection use the authenticated CLI for your repository host:
 
@@ -351,8 +352,37 @@ shirei worktrees prune --merged --yes [PATH...]
 
 A branch counts as merged when its HEAD is in a remote default branch or in a
 merged PR or MR. Dirty, unmerged, detached, primary, and current-directory
-worktrees are skipped with a reason. `shirei worktrees prune --missing` drops
+worktrees are skipped with a reason, and so are locked worktrees, those a process
+or terminal tab works in, and those with another repository cloned inside. `shirei worktrees prune --missing` drops
 registry entries whose directories are gone and deletes nothing on disk.
+
+`shirei pr create` and `shirei stack submit` also remove the repository's
+worktrees whose reviews were merged lately, by the same rules, once they had no
+activity for a day.
+
+Delete generated directories (`node_modules`, `target`, `dist`, `.turbo`, and
+similar) from worktrees without a commit or file change for 7 days, and keep the
+worktrees:
+
+```bash
+shirei worktrees strip
+shirei worktrees strip --yes [--idle-days N] [PATH...]
+```
+
+Only directories that Git ignores and that hold no Git repository are deleted.
+Reinstall or rebuild to get them
+back.
+
+To keep disk use bounded, run these daily, for example from cron or launchd. A
+branch without commits of its own counts as merged, so pass `--idle-days` to keep
+worktrees that were just created:
+
+```bash
+shirei worktrees scan
+shirei worktrees prune --missing
+shirei worktrees prune --merged --idle-days 1 --yes
+shirei worktrees strip --yes
+```
 
 Find potentially unfinished worktrees that have no active or merged pull or merge request:
 
@@ -382,6 +412,8 @@ shirei worktrees unfinished
 | `shirei worktrees add <path>` | Register one linked worktree without a full scan. |
 | `shirei worktrees prune` | Select and permanently delete worktree directories, metadata, local branches, and Shirei entries. |
 | `shirei worktrees prune --merged [--yes] [path...]` | Preview, or with `--yes` delete, clean merged worktrees and their local branches. |
+| `shirei worktrees prune --merged --idle-days <n>` | Also keep worktrees with activity in the last `n` days. |
+| `shirei worktrees strip [--idle-days <n>] [--yes] [path...]` | Preview, or with `--yes` delete, generated directories of idle worktrees. |
 | `shirei worktrees prune --missing` | Remove registry entries whose paths are gone. |
 | `shirei capabilities [--json]` | Print the version, git SHA, and every subcommand with its flags. |
 | `shirei pr create` | Push the current branch and create or reuse its GitHub PR or GitLab MR. |
