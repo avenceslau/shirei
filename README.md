@@ -352,8 +352,8 @@ shirei worktrees prune --merged --yes [PATH...]
 
 A branch counts as merged when its HEAD is in a remote default branch or in a
 merged PR or MR. Dirty, unmerged, detached, primary, and current-directory
-worktrees are skipped with a reason, and so are locked worktrees and those a
-process or terminal tab works in. `shirei worktrees prune --missing` drops
+worktrees are skipped with a reason, and so are locked worktrees, those a process
+or terminal tab works in, and those with another repository cloned inside. `shirei worktrees prune --missing` drops
 registry entries whose directories are gone and deletes nothing on disk.
 
 `shirei pr create` and `shirei stack submit` also remove the repository's

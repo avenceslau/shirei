@@ -2407,16 +2407,20 @@ fn merged_worktree_branch(
     if !idle_for.is_zero() {
         require_idle(&worktree.path, idle_for)?;
     }
-    if status.merge == git::MergeStatus::Merged {
-        return Ok(branch);
-    }
-    match forge::review_status(&worktree.path, &branch) {
-        forge::ReviewStatus::Merged => Ok(branch),
-        forge::ReviewStatus::Open => Err("open-review".to_string()),
-        forge::ReviewStatus::Unknown(_) if status.merge == git::MergeStatus::Unknown => {
-            Err("merge-unknown".to_string())
+    if status.merge != git::MergeStatus::Merged {
+        match forge::review_status(&worktree.path, &branch) {
+            forge::ReviewStatus::Merged => {}
+            forge::ReviewStatus::Open => return Err("open-review".to_string()),
+            forge::ReviewStatus::Unknown(_) if status.merge == git::MergeStatus::Unknown => {
+                return Err("merge-unknown".to_string());
+            }
+            _ => return Err("unmerged".to_string()),
         }
-        _ => Err("unmerged".to_string()),
+    }
+    match cleanup::holds_nested_repository(&worktree.path) {
+        Ok(false) => Ok(branch),
+        Ok(true) => Err("nested-repository".to_string()),
+        Err(error) => Err(format!("inspection-error: {error:#}")),
     }
 }
 

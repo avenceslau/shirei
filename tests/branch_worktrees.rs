@@ -670,9 +670,11 @@ fn make_idle(worktree: &Path) {
 fn prune_merged_keeps_worktrees_that_are_new_in_use_or_locked() {
     let repo = setup();
     publish_main(&repo);
-    let [new, in_use, locked, idle] =
-        ["new", "in-use", "locked", "idle"].map(|name| new_worktree(&repo, name));
-    for worktree in [&in_use, &locked, &idle] {
+    fs::write(repo.main.join(".git/info/exclude"), "target\n").unwrap();
+    let [new, in_use, locked, with_clone, idle] =
+        ["new", "in-use", "locked", "with-clone", "idle"].map(|name| new_worktree(&repo, name));
+    fs::create_dir_all(with_clone.join("target/clone/.git")).unwrap();
+    for worktree in [&in_use, &locked, &with_clone, &idle] {
         make_idle(worktree);
     }
     git(&repo.main, &["worktree", "lock", &locked.to_string_lossy()]);
@@ -702,6 +704,7 @@ fn prune_merged_keeps_worktrees_that_are_new_in_use_or_locked() {
         (&new, "recent-activity"),
         (&in_use, "in-use"),
         (&locked, "locked"),
+        (&with_clone, "nested-repository"),
     ] {
         assert!(
             removed.contains(&format!("skip {}\treason={reason}\n", worktree.display())),

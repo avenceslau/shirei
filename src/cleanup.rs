@@ -162,6 +162,21 @@ pub fn generated_directories(worktree: &Path) -> Result<Vec<PathBuf>> {
     Ok(generated)
 }
 
+/// Whether another repository was cloned inside the worktree, where its commits
+/// may exist nowhere else.
+pub fn holds_nested_repository(worktree: &Path) -> Result<bool> {
+    let entries = std::fs::read_dir(worktree)
+        .with_context(|| format!("read directory {}", worktree.display()))?;
+    for entry in entries {
+        let entry = entry?;
+        // The worktree's own `.git` is a file.
+        if entry.file_type()?.is_dir() && holds_git_repository(&entry.path())? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn holds_git_repository(directory: &Path) -> Result<bool> {
     let mut directories = vec![directory.to_path_buf()];
     while let Some(directory) = directories.pop() {
