@@ -673,7 +673,12 @@ fn prune_merged_keeps_worktrees_that_are_new_in_use_or_locked() {
     fs::write(repo.main.join(".git/info/exclude"), "target\n").unwrap();
     let [new, in_use, locked, with_clone, idle] =
         ["new", "in-use", "locked", "with-clone", "idle"].map(|name| new_worktree(&repo, name));
-    fs::create_dir_all(with_clone.join("target/clone/.git")).unwrap();
+    fs::create_dir_all(with_clone.join("target/clone")).unwrap();
+    git(&with_clone.join("target/clone"), &["init"]);
+    fs::write(with_clone.join("target/clone/file"), "x\n").unwrap();
+    git(&with_clone.join("target/clone"), &["add", "file"]);
+    fs::create_dir_all(idle.join("target/patched")).unwrap();
+    git(&idle.join("target/patched"), &["init"]);
     for worktree in [&in_use, &locked, &with_clone, &idle] {
         make_idle(worktree);
     }
@@ -836,7 +841,9 @@ fn strip_deletes_only_ignored_generated_directories_of_idle_worktrees() {
             fs::create_dir_all(worktree.join(directory)).unwrap();
             fs::write(worktree.join(directory).join("file"), "x").unwrap();
         }
-        fs::create_dir_all(worktree.join("packages/c/target/clone/.git")).unwrap();
+        let clone = worktree.join("packages/c/target/clone/.git/objects/ab");
+        fs::create_dir_all(&clone).unwrap();
+        fs::write(clone.join("cdef"), "object\n").unwrap();
         fs::write(worktree.join("notes.local"), "notes\n").unwrap();
         fs::write(worktree.join("uncommitted.txt"), "wip\n").unwrap();
         make_idle(worktree);

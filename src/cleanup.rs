@@ -217,6 +217,37 @@ pub fn holds_nested_repository(worktree: &Path) -> Result<bool> {
     Ok(false)
 }
 
+/// Some build scripts run `git init` in their output only to apply patches, which
+/// leaves a repository without a single object. A `.git` file points to a
+/// repository elsewhere, so it counts.
+fn holds_git_objects(git_path: &Path) -> Result<bool> {
+    if !std::fs::symlink_metadata(git_path)
+        .with_context(|| format!("read {}", git_path.display()))?
+        .is_dir()
+    {
+        return Ok(true);
+    }
+    let mut directories = vec![git_path.join("objects")];
+    while let Some(directory) = directories.pop() {
+        let entries = match std::fs::read_dir(&directory) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("read directory {}", directory.display()));
+            }
+        };
+        for entry in entries {
+            let entry = entry?;
+            if !entry.file_type()?.is_dir() {
+                return Ok(true);
+            }
+            directories.push(entry.path());
+        }
+    }
+    Ok(false)
+}
+
 fn holds_git_repository(directory: &Path) -> Result<bool> {
     let mut directories = vec![directory.to_path_buf()];
     while let Some(directory) = directories.pop() {
@@ -224,7 +255,7 @@ fn holds_git_repository(directory: &Path) -> Result<bool> {
             .with_context(|| format!("read directory {}", directory.display()))?;
         for entry in entries {
             let entry = entry?;
-            if entry.file_name() == ".git" {
+            if entry.file_name() == ".git" && holds_git_objects(&entry.path())? {
                 return Ok(true);
             }
             if entry.file_type()?.is_dir() {
