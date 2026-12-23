@@ -736,6 +736,32 @@ fn prune_merged_keeps_what_other_commands_save_while_it_runs() {
 }
 
 #[test]
+fn prune_merged_keeps_a_change_made_after_its_clean_check() {
+    let repo = setup();
+    publish_main(&repo);
+    let worktree = new_worktree(&repo, "merged");
+    // The second call comes after the worktree was found clean.
+    executable(
+        &repo.bin.join("lsof"),
+        &format!(
+            "#!/bin/sh\n[ -e {0} ] && echo wip > {1}/wip.txt\ntouch {0}\necho p1\n",
+            repo.root.join("called").display(),
+            worktree.display()
+        ),
+    );
+
+    let output = run_shirei(
+        &repo,
+        &repo.main,
+        &["worktrees", "prune", "--merged", "--yes"],
+    );
+
+    assert!(!output.status.success());
+    assert!(worktree.join("wip.txt").exists());
+    assert!(git(&repo.main, &["branch"]).contains("merged"));
+}
+
+#[test]
 fn strip_deletes_only_ignored_generated_directories_of_idle_worktrees() {
     let repo = setup();
     fs::write(

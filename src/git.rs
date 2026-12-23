@@ -298,11 +298,20 @@ pub fn inspect_worktree(worktree: &Path) -> Result<WorktreeStatus> {
     })
 }
 
-pub fn remove_worktree(repo: &Path, worktree: &Path) -> Result<()> {
+/// Without `discard_changes`, Git refuses to remove a locked worktree or one
+/// with uncommitted changes.
+pub fn remove_worktree(repo: &Path, worktree: &Path, discard_changes: bool) -> Result<()> {
+    let force: &[&str] = if discard_changes {
+        &["--force", "--force"]
+    } else {
+        &[]
+    };
     let output = Command::new("git")
         .arg("-C")
         .arg(repo)
-        .args(["worktree", "remove", "--force", "--force", "--"])
+        .args(["worktree", "remove"])
+        .args(force)
+        .arg("--")
         .arg(worktree)
         .output()
         .context("failed to run git worktree remove")?;
@@ -1461,7 +1470,7 @@ mod tests {
             .contains("detached HEAD"));
 
         fs::write(worktree.join("dirty.txt"), "delete me\n").unwrap();
-        remove_worktree(&repo, &worktree).unwrap();
+        remove_worktree(&repo, &worktree, true).unwrap();
         assert!(!worktree.exists());
         delete_local_branch(&repo, "feature/test").unwrap();
         let branch = Command::new("git")

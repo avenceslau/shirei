@@ -2169,6 +2169,7 @@ fn delete_tracked_worktree(
     worktree: &Worktree,
     repo_path: &Path,
     fallback_branch: Option<String>,
+    discard_changes: bool,
 ) -> Result<()> {
     let canonical_worktree =
         std::fs::canonicalize(&worktree.path).unwrap_or_else(|_| worktree.path.clone());
@@ -2180,7 +2181,7 @@ fn delete_tracked_worktree(
         return Err(anyhow!("refusing to remove the primary worktree"));
     }
     match &git_ref {
-        Some(item) => git::remove_worktree(repo_path, &item.path)?,
+        Some(item) => git::remove_worktree(repo_path, &item.path, discard_changes)?,
         None if worktree.path.exists() => {
             return Err(anyhow!("directory is not registered as a Git worktree"));
         }
@@ -2322,7 +2323,7 @@ fn delete_unused_worktree(worktree: &Worktree, branch: &str) -> Result<bool> {
     if is_in_use(worktree, &PathsInUse::read()?) {
         return Ok(false);
     }
-    delete_tracked_worktree(worktree, &worktree.repo, Some(branch.to_string()))?;
+    delete_tracked_worktree(worktree, &worktree.repo, Some(branch.to_string()), false)?;
     Ok(true)
 }
 
@@ -2675,7 +2676,7 @@ fn run_worktrees_prune() -> Result<()> {
     let mut removed = 0usize;
     let mut failures = Vec::new();
     for (worktree, repo_path, fallback_branch, _) in selected {
-        match delete_tracked_worktree(&worktree, &repo_path, fallback_branch) {
+        match delete_tracked_worktree(&worktree, &repo_path, fallback_branch, true) {
             Ok(()) => removed += 1,
             Err(error) => failures.push(format!("{}: {error:#}", worktree.path.display())),
         }
