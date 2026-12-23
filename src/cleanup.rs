@@ -8,6 +8,7 @@ use crate::git;
 /// Directories that installs, builds, and tests write and can write again.
 const GENERATED_DIRECTORY_NAMES: &[&str] = &[
     ".astro",
+    ".cache",
     ".mypy_cache",
     ".next",
     ".nuxt",
@@ -22,6 +23,7 @@ const GENERATED_DIRECTORY_NAMES: &[&str] = &[
     ".vite",
     ".wrangler",
     "__pycache__",
+    "build",
     "coverage",
     "dist",
     "node_modules",
@@ -128,6 +130,51 @@ fn last_head_change(worktree: &Path) -> Result<Option<SystemTime>> {
 /// is left out, and so is one that holds a clone, whose commits may exist
 /// nowhere else.
 pub fn generated_directories(worktree: &Path) -> Result<Vec<PathBuf>> {
+    let mut generated = Vec::new();
+    // `--directory` prints a directory without tracked files as one path that
+    // ends with a slash.
+    for path in list_ignored(worktree, &["--directory"])? {
+        let Some(path) = path.strip_suffix('/').map(PathBuf::from) else {
+            continue;
+        };
+        if has_generated_name(&path) && !holds_git_repository(&worktree.join(&path))? {
+            generated.push(path);
+        }
+    }
+    Ok(generated)
+}
+
+/// An ignored file, relative to the worktree, that no build or install writes
+/// again, such as local settings or test results. Files in generated
+/// directories and at `disposable` Git glob pathspecs do not count.
+pub fn irreplaceable_ignored_file(
+    worktree: &Path,
+    disposable: &[String],
+) -> Result<Option<PathBuf>> {
+    let excluded: Vec<String> = disposable
+        .iter()
+        .map(|pattern| format!(":(exclude,glob){pattern}"))
+        .collect();
+    let mut arguments = vec!["--", "."];
+    arguments.extend(excluded.iter().map(String::as_str));
+
+    for path in list_ignored(worktree, &arguments)? {
+        let path = PathBuf::from(path);
+        if path.ends_with(".DS_Store") || path.ancestors().any(has_generated_name) {
+            continue;
+        }
+        let metadata = std::fs::symlink_metadata(worktree.join(&path))
+            .with_context(|| format!("read {}", path.display()))?;
+        // Deleting a link keeps what it points to.
+        if !metadata.is_symlink() {
+            return Ok(Some(path));
+        }
+    }
+    Ok(None)
+}
+
+/// Untracked paths that Git ignores, relative to the worktree.
+fn list_ignored(worktree: &Path, arguments: &[&str]) -> Result<Vec<String>> {
     let output = Command::new("git")
         .arg("-C")
         .arg(worktree)
@@ -136,9 +183,9 @@ pub fn generated_directories(worktree: &Path) -> Result<Vec<PathBuf>> {
             "--others",
             "--ignored",
             "--exclude-standard",
-            "--directory",
             "-z",
         ])
+        .args(arguments)
         .output()
         .context("failed to run git ls-files")?;
     if !output.status.success() {
@@ -148,18 +195,11 @@ pub fn generated_directories(worktree: &Path) -> Result<Vec<PathBuf>> {
             String::from_utf8_lossy(&output.stderr).trim()
         ));
     }
-    let mut generated = Vec::new();
-    for path in String::from_utf8_lossy(&output.stdout)
+    Ok(String::from_utf8_lossy(&output.stdout)
         .split('\0')
-        .filter_map(|path| path.strip_suffix('/'))
-        .map(PathBuf::from)
-        .filter(|path| has_generated_name(path))
-    {
-        if !holds_git_repository(&worktree.join(&path))? {
-            generated.push(path);
-        }
-    }
-    Ok(generated)
+        .filter(|path| !path.is_empty())
+        .map(str::to_string)
+        .collect())
 }
 
 /// Whether another repository was cloned inside the worktree, where its commits

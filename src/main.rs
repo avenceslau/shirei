@@ -2418,8 +2418,16 @@ fn merged_worktree_branch(
         }
     }
     match cleanup::holds_nested_repository(&worktree.path) {
-        Ok(false) => Ok(branch),
-        Ok(true) => Err("nested-repository".to_string()),
+        Ok(false) => {}
+        Ok(true) => return Err("nested-repository".to_string()),
+        Err(error) => return Err(format!("inspection-error: {error:#}")),
+    }
+    let disposable = config::load()
+        .map_err(|error| format!("config-error: {error:#}"))?
+        .disposable_ignored_paths;
+    match cleanup::irreplaceable_ignored_file(&worktree.path, &disposable) {
+        Ok(None) => Ok(branch),
+        Ok(Some(file)) => Err(format!("ignored-file: {}", file.display())),
         Err(error) => Err(format!("inspection-error: {error:#}")),
     }
 }

@@ -33,6 +33,10 @@ pub struct Config {
     /// non-cone sparse checkout.
     #[serde(default)]
     pub checkout_exclude: Vec<String>,
+    /// Git glob pathspecs of ignored files, such as generated docs, that
+    /// `worktrees prune --merged` may delete with a worktree.
+    #[serde(default)]
+    pub disposable_ignored_paths: Vec<String>,
     #[serde(default)]
     pub review: ReviewConfig,
 }
@@ -84,6 +88,7 @@ impl Default for Config {
             worktree_exclude_prefixes: default_worktree_exclude_prefixes(),
             run_install_on_create: default_run_install_on_create(),
             checkout_exclude: Vec::new(),
+            disposable_ignored_paths: Vec::new(),
             review: ReviewConfig::default(),
         }
     }

@@ -716,6 +716,56 @@ fn prune_merged_keeps_worktrees_that_are_new_in_use_or_locked() {
 }
 
 #[test]
+fn prune_merged_keeps_ignored_files_that_no_build_writes() {
+    let repo = setup();
+    fs::write(
+        repo.main.join(".gitignore"),
+        "node_modules\nresults\nnotes.local\ndocs/reference/*.md\n",
+    )
+    .unwrap();
+    git(&repo.main, &["add", "-A"]);
+    git(&repo.main, &["commit", "-m", "ignore"]);
+    publish_main(&repo);
+    let config = fs::read_to_string(&repo.config).unwrap();
+    fs::write(
+        &repo.config,
+        format!("disposable_ignored_paths = [\"docs/reference/*.md\"]\n{config}"),
+    )
+    .unwrap();
+    let worktrees = [
+        ("settings", "notes.local"),
+        ("results", "results/run/report.json"),
+        ("packages", "results/old/node_modules/a/index.js"),
+        ("generated-docs", "docs/reference/api.md"),
+    ]
+    .map(|(name, file)| {
+        let worktree = new_worktree(&repo, name);
+        fs::create_dir_all(worktree.join(file).parent().unwrap()).unwrap();
+        fs::write(worktree.join(file), "x\n").unwrap();
+        worktree
+    });
+
+    let output = assert_success(&run_shirei(
+        &repo,
+        &repo.main,
+        &["worktrees", "prune", "--merged", "--yes"],
+    ));
+
+    let [settings, results, packages, generated_docs] = &worktrees;
+    assert!(
+        output.contains(&format!(
+            "skip {}\treason=ignored-file: notes.local\n",
+            settings.display()
+        )),
+        "{output}"
+    );
+    assert!(settings.join("notes.local").exists());
+    assert!(results.join("results/run/report.json").exists());
+    assert!(!packages.exists());
+    assert!(!generated_docs.exists());
+}
+
+#[test]
 fn prune_merged_keeps_what_other_commands_save_while_it_runs() {
     let repo = setup();
     publish_main(&repo);
