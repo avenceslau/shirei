@@ -32,7 +32,6 @@ impl Picker {
         let folder = root.join("project with spaces");
         fs::create_dir(&bin).unwrap();
         fs::create_dir(&folder).unwrap();
-        // Any rex command other than these fails.
         executable(
             &bin.join("rex"),
             r#"#!/bin/sh
@@ -116,6 +115,21 @@ exit "${SHIREI_TEST_REX_EXIT:-0}"
             String::from_utf8_lossy(&output.stderr)
         );
     }
+
+    fn assert_opened_folder(&self, placement_args: &[&str]) {
+        let expected = format!(
+            "{}\n--cwd\n{}\n--json\n",
+            placement_args.join("\n"),
+            self.folder.display()
+        );
+        assert_eq!(fs::read_to_string(&self.log).unwrap(), expected);
+    }
+}
+
+fn assert_failure(output: &Output, message: &str) {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(stderr.contains(message), "{stderr}");
 }
 
 #[test]
@@ -123,13 +137,15 @@ fn folder_selection_opens_a_split_without_switching_or_creating_sessions() {
     let picker = Picker::new();
     let output = picker.command().output().unwrap();
     picker.assert_success(&output);
-    assert_eq!(
-        fs::read_to_string(&picker.log).unwrap(),
-        format!(
-            "split\n--session\nsession:picker\n--block\nblock:picker\n--split\nright\n--cwd\n{}\n--json\n",
-            picker.folder.display()
-        )
-    );
+    picker.assert_opened_folder(&[
+        "split",
+        "--session",
+        "session:picker",
+        "--block",
+        "block:picker",
+        "--split",
+        "right",
+    ]);
     let state: serde_json::Value =
         serde_json::from_slice(&fs::read(picker.state.join("state.json")).unwrap()).unwrap();
     assert_eq!(state["recent"][0]["path"], picker.folder.to_str().unwrap());
@@ -145,13 +161,15 @@ fn alt_enter_opens_the_split_below_the_given_block() {
         .output()
         .unwrap();
     picker.assert_success(&output);
-    assert_eq!(
-        fs::read_to_string(&picker.log).unwrap(),
-        format!(
-            "split\n--session\nsession:origin\n--block\nblock:origin\n--split\nbelow\n--cwd\n{}\n--json\n",
-            picker.folder.display()
-        )
-    );
+    picker.assert_opened_folder(&[
+        "split",
+        "--session",
+        "session:origin",
+        "--block",
+        "block:origin",
+        "--split",
+        "below",
+    ]);
 }
 
 #[test]
@@ -164,21 +182,14 @@ fn alt_t_opens_the_folder_in_a_new_tab() {
         .output()
         .unwrap();
     picker.assert_success(&output);
-    assert_eq!(
-        fs::read_to_string(&picker.log).unwrap(),
-        format!(
-            "window\nnew\n--session\nsession:origin\n--cwd\n{}\n--json\n",
-            picker.folder.display()
-        )
-    );
+    picker.assert_opened_folder(&["window", "new", "--session", "session:origin"]);
 }
 
 #[test]
 fn split_mode_requires_a_rex_terminal() {
     let picker = Picker::new();
     let output = picker.command().env_remove("REX_BLOCK").output().unwrap();
-    assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("inside a Rex terminal"));
+    assert_failure(&output, "inside a Rex terminal");
     assert!(!picker.log.exists());
 }
 
@@ -190,8 +201,7 @@ fn a_closed_anchor_block_is_reported() {
         .args(["--split-beside", "block:closed"])
         .output()
         .unwrap();
-    assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("block target not found"));
+    assert_failure(&output, "block target not found");
     assert!(!picker.log.exists());
 }
 
@@ -205,13 +215,15 @@ fn rex_session_is_used_when_the_block_cannot_be_inspected() {
         .output()
         .unwrap();
     picker.assert_success(&output);
-    assert_eq!(
-        fs::read_to_string(&picker.log).unwrap(),
-        format!(
-            "split\n--session\nsession:environment\n--block\nblock:uninspectable\n--split\nright\n--cwd\n{}\n--json\n",
-            picker.folder.display()
-        )
-    );
+    picker.assert_opened_folder(&[
+        "split",
+        "--session",
+        "session:environment",
+        "--block",
+        "block:uninspectable",
+        "--split",
+        "right",
+    ]);
 }
 
 #[test]
@@ -263,8 +275,7 @@ fn split_failure_does_not_record_the_directory_as_recent() {
         .env("SHIREI_TEST_REX_EXIT", "1")
         .output()
         .unwrap();
-    assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("rex split"));
+    assert_failure(&output, "rex split");
     assert!(!picker.state.join("state.json").exists());
 }
 

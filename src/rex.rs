@@ -138,8 +138,7 @@ pub enum Placement {
     Tab,
 }
 
-/// Open a shell in a split or a new tab of the current session; no Rex.app
-/// action or Remote Control is needed.
+/// Unlike `select_session`, this needs no Rex.app client or Remote Control.
 pub fn open_directory(path: &Path, anchor_block: Option<&str>, placement: Placement) -> Result<()> {
     let anchor_block = anchor_block
         .filter(|block| !block.is_empty())
