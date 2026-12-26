@@ -32,10 +32,21 @@ impl Picker {
         let folder = root.join("project with spaces");
         fs::create_dir(&bin).unwrap();
         fs::create_dir(&folder).unwrap();
-        // Any rex command other than a split or a new window fails.
         executable(
             &bin.join("rex"),
-            "#!/bin/sh\nprintf '%s\\n' \"$@\" >> \"$SHIREI_TEST_REX_LOG\"\ncase \"$1\" in split|window) ;; *) exit 99 ;; esac\nexit \"${SHIREI_TEST_REX_EXIT:-0}\"\n",
+            r#"#!/bin/sh
+case "$1 $2 $3" in
+  "block inspect block:picker") printf '{"session_id":"session:picker","block":{}}'; exit ;;
+  "block inspect block:origin") printf '{"session_id":"session:origin","block":{}}'; exit ;;
+  "block inspect "*) echo "block target not found" >&2; exit 3 ;;
+  "ls --json ") printf '{"sessions":[{"session_id":"session:origin","label":"origin"},{"session_id":"session:picker","label":"picker"}]}'; exit ;;
+  "session inspect "*) printf '{"windows":[]}'; exit ;;
+  split*|window*) ;;
+  *) exit 99 ;;
+esac
+printf '%s\n' "$@" >> "$SHIREI_TEST_REX_LOG"
+exit "${SHIREI_TEST_REX_EXIT:-0}"
+"#,
         );
         executable(
             &bin.join("fzf"),
@@ -67,9 +78,16 @@ impl Picker {
     }
 
     fn command(&self) -> Command {
+        let mut command = self.shirei();
+        command.arg("pick");
+        command
+    }
+
+    /// Runs Shirei with the environment of a Rex 1.0 terminal, which has no
+    /// `REX_SESSION`.
+    fn shirei(&self) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_shirei"));
         command
-            .arg("pick")
             .current_dir(&self.root)
             .env("SHIREI_CONFIG", &self.config)
             .env("SHIREI_STATE_DIR", &self.state)
@@ -77,7 +95,7 @@ impl Picker {
             .env("SHIREI_TEST_REX_EXIT", "0")
             .env("SHIREI_TEST_CANCEL", "0")
             .env("SHIREI_TEST_KEY", "")
-            .env("REX_SESSION", "session:test")
+            .env_remove("REX_SESSION")
             .env("REX_BLOCK", "block:picker")
             .env(
                 "PATH",
@@ -97,6 +115,21 @@ impl Picker {
             String::from_utf8_lossy(&output.stderr)
         );
     }
+
+    fn assert_opened_folder(&self, placement_args: &[&str]) {
+        let expected = format!(
+            "{}\n--cwd\n{}\n--json\n",
+            placement_args.join("\n"),
+            self.folder.display()
+        );
+        assert_eq!(fs::read_to_string(&self.log).unwrap(), expected);
+    }
+}
+
+fn assert_failure(output: &Output, message: &str) {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(stderr.contains(message), "{stderr}");
 }
 
 #[test]
@@ -104,13 +137,15 @@ fn folder_selection_opens_a_split_without_switching_or_creating_sessions() {
     let picker = Picker::new();
     let output = picker.command().output().unwrap();
     picker.assert_success(&output);
-    assert_eq!(
-        fs::read_to_string(&picker.log).unwrap(),
-        format!(
-            "split\n--session\nsession:test\n--block\nblock:picker\n--split\nright\n--cwd\n{}\n--json\n",
-            picker.folder.display()
-        )
-    );
+    picker.assert_opened_folder(&[
+        "split",
+        "--session",
+        "session:picker",
+        "--block",
+        "block:picker",
+        "--split",
+        "right",
+    ]);
     let state: serde_json::Value =
         serde_json::from_slice(&fs::read(picker.state.join("state.json")).unwrap()).unwrap();
     assert_eq!(state["recent"][0]["path"], picker.folder.to_str().unwrap());
@@ -126,13 +161,15 @@ fn alt_enter_opens_the_split_below_the_given_block() {
         .output()
         .unwrap();
     picker.assert_success(&output);
-    assert_eq!(
-        fs::read_to_string(&picker.log).unwrap(),
-        format!(
-            "split\n--session\nsession:test\n--block\nblock:origin\n--split\nbelow\n--cwd\n{}\n--json\n",
-            picker.folder.display()
-        )
-    );
+    picker.assert_opened_folder(&[
+        "split",
+        "--session",
+        "session:origin",
+        "--block",
+        "block:origin",
+        "--split",
+        "below",
+    ]);
 }
 
 #[test]
@@ -140,26 +177,94 @@ fn alt_t_opens_the_folder_in_a_new_tab() {
     let picker = Picker::new();
     let output = picker
         .command()
+        .args(["--split-beside", "block:origin"])
         .env("SHIREI_TEST_KEY", "alt-t")
         .output()
         .unwrap();
     picker.assert_success(&output);
-    assert_eq!(
-        fs::read_to_string(&picker.log).unwrap(),
-        format!(
-            "window\nnew\n--session\nsession:test\n--cwd\n{}\n--json\n",
-            picker.folder.display()
-        )
-    );
+    picker.assert_opened_folder(&["window", "new", "--session", "session:origin"]);
 }
 
 #[test]
-fn split_mode_requires_a_rex_session() {
+fn split_mode_requires_a_rex_terminal() {
     let picker = Picker::new();
-    let output = picker.command().env_remove("REX_SESSION").output().unwrap();
-    assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("inside a Rex terminal"));
+    let output = picker.command().env_remove("REX_BLOCK").output().unwrap();
+    assert_failure(&output, "inside a Rex terminal");
     assert!(!picker.log.exists());
+}
+
+#[test]
+fn a_closed_anchor_block_is_reported() {
+    let picker = Picker::new();
+    let output = picker
+        .command()
+        .args(["--split-beside", "block:closed"])
+        .output()
+        .unwrap();
+    assert_failure(&output, "block target not found");
+    assert!(!picker.log.exists());
+}
+
+#[test]
+fn rex_session_is_used_when_the_block_cannot_be_inspected() {
+    let picker = Picker::new();
+    let output = picker
+        .command()
+        .env("REX_SESSION", "session:environment")
+        .env("REX_BLOCK", "block:uninspectable")
+        .output()
+        .unwrap();
+    picker.assert_success(&output);
+    picker.assert_opened_folder(&[
+        "split",
+        "--session",
+        "session:environment",
+        "--block",
+        "block:uninspectable",
+        "--split",
+        "right",
+    ]);
+}
+
+#[test]
+fn the_blocks_session_takes_precedence_over_rex_session() {
+    let picker = Picker::new();
+    let output = picker
+        .command()
+        .env("REX_SESSION", "session:environment")
+        .output()
+        .unwrap();
+    picker.assert_success(&output);
+    assert!(fs::read_to_string(&picker.log)
+        .unwrap()
+        .starts_with("split\n--session\nsession:picker\n"));
+}
+
+#[test]
+fn sessions_marks_the_session_of_the_current_block() {
+    let picker = Picker::new();
+    let output = picker.shirei().arg("sessions").output().unwrap();
+    picker.assert_success(&output);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let lines: Vec<_> = stdout.lines().collect();
+    assert_eq!(lines.len(), 2, "{stdout}");
+    assert!(lines[0].starts_with("  origin"), "{stdout}");
+    assert!(lines[1].starts_with("* picker"), "{stdout}");
+}
+
+#[test]
+fn sessions_are_listed_when_the_current_block_is_gone() {
+    let picker = Picker::new();
+    let output = picker
+        .shirei()
+        .arg("sessions")
+        .env("REX_BLOCK", "block:closed")
+        .output()
+        .unwrap();
+    picker.assert_success(&output);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(stdout.lines().count(), 2, "{stdout}");
+    assert!(!stdout.contains('*'), "{stdout}");
 }
 
 #[test]
@@ -170,8 +275,7 @@ fn split_failure_does_not_record_the_directory_as_recent() {
         .env("SHIREI_TEST_REX_EXIT", "1")
         .output()
         .unwrap();
-    assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("rex split"));
+    assert_failure(&output, "rex split");
     assert!(!picker.state.join("state.json").exists());
 }
 

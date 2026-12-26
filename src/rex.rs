@@ -77,7 +77,7 @@ pub fn list_sessions() -> Result<Vec<Session>> {
         .output()
         .context("failed to run `rex ls`; is rex installed?")?;
     let response: ListResponse = parse_output(output, "rex ls")?;
-    let current = std::env::var("REX_SESSION").ok();
+    let current = current_session_id().ok().flatten();
 
     response
         .sessions
@@ -96,16 +96,28 @@ pub fn list_sessions() -> Result<Vec<Session>> {
         .collect()
 }
 
-/// Rex 1.0 sets only `REX_BLOCK` in its terminals, so the session comes from
-/// the block when `REX_SESSION` is unset.
 pub fn current_session_id() -> Result<Option<String>> {
-    if let Some(session) = std::env::var("REX_SESSION")
+    session_id_for_block(current_block_id().as_deref())
+}
+
+/// Rex 1.0 sets only `REX_BLOCK` in its terminals. Older versions also set
+/// `REX_SESSION`, which is used when the block cannot be inspected.
+fn session_id_for_block(block: Option<&str>) -> Result<Option<String>> {
+    let session_from_environment = std::env::var("REX_SESSION")
         .ok()
-        .filter(|id| !id.is_empty())
-    {
-        return Ok(Some(session));
+        .filter(|id| !id.is_empty());
+    let Some(block) = block else {
+        return Ok(session_from_environment);
+    };
+
+    match inspect_block(block) {
+        Ok(response) => Ok(Some(response.session_id)),
+        Err(error) => session_from_environment.map(Some).ok_or(error),
     }
-    Ok(inspect_current_block()?.map(|response| response.session_id))
+}
+
+fn current_block_id() -> Option<String> {
+    std::env::var("REX_BLOCK").ok().filter(|id| !id.is_empty())
 }
 
 pub fn create_session(name: &str, path: &Path) -> Result<String> {
@@ -126,23 +138,19 @@ pub enum Placement {
     Tab,
 }
 
-/// Open a shell in a split or a new tab of the current session; no Rex.app
-/// action or Remote Control is needed.
+/// Unlike `select_session`, this needs no Rex.app client or Remote Control.
 pub fn open_directory(path: &Path, anchor_block: Option<&str>, placement: Placement) -> Result<()> {
-    let session = std::env::var("REX_SESSION")
-        .ok()
-        .filter(|id| !id.is_empty())
+    let anchor_block = anchor_block
+        .filter(|block| !block.is_empty())
+        .map(str::to_string)
+        .or_else(current_block_id);
+    let session = session_id_for_block(anchor_block.as_deref())?
         .context("rex_picker_split requires running Shirei inside a Rex terminal")?;
     let direction = match placement {
         Placement::SplitRight => "right",
         Placement::SplitBelow => "below",
         Placement::Tab => return open_window(&session, path),
     };
-    let anchor_block = anchor_block
-        .filter(|block| !block.is_empty())
-        .map(str::to_string)
-        .or_else(|| std::env::var("REX_BLOCK").ok())
-        .filter(|block| !block.is_empty());
 
     let mut command = Command::new("rex");
     command.args(["split", "--session", &session]);
@@ -280,18 +288,15 @@ fn block_path(session: &str, block: &str) -> Option<String> {
 }
 
 fn current_client() -> Option<String> {
-    inspect_current_block().ok().flatten()?.block.owner
+    inspect_block(&current_block_id()?).ok()?.block.owner
 }
 
-fn inspect_current_block() -> Result<Option<BlockInspectResponse>> {
-    let Some(block) = std::env::var("REX_BLOCK").ok().filter(|id| !id.is_empty()) else {
-        return Ok(None);
-    };
+fn inspect_block(block: &str) -> Result<BlockInspectResponse> {
     let output = Command::new("rex")
-        .args(["block", "inspect", &block, "--json"])
+        .args(["block", "inspect", block, "--json"])
         .output()
         .context("failed to run `rex block inspect`; is rex installed?")?;
-    parse_output(output, "rex block inspect").map(Some)
+    parse_output(output, "rex block inspect")
 }
 
 fn parse_output<T: serde::de::DeserializeOwned>(output: Output, command: &str) -> Result<T> {
