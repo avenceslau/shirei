@@ -829,10 +829,16 @@ export default function (pi: ExtensionAPI) {
 		},
 		handler: async (args, ctx) => {
 			const parts = args.trim().split(/\s+/).filter(Boolean);
+			const insideTerminalBackend = Boolean(
+				process.env.TMUX ||
+				process.env.HERDR_ENV ||
+				process.env.REX_SESSION ||
+				process.env.REX_BLOCK,
+			);
 			let commandArgs: string[];
 
 			if (parts[0] === "branch") {
-				if (!process.env.TMUX && !process.env.HERDR_ENV && !process.env.REX_SESSION) {
+				if (!insideTerminalBackend) {
 					ctx.ui.notify("/shirei branch requires Pi to be running inside tmux, Herdr, or Rex", "warning");
 					return;
 				}
@@ -857,7 +863,7 @@ export default function (pi: ExtensionAPI) {
 				commandArgs = ["branch", branch, "--base", base, "--open"];
 			} else if (parts[0] === "stack") {
 				if (parts[1] === "branch") {
-					if (!process.env.TMUX && !process.env.HERDR_ENV && !process.env.REX_SESSION) {
+					if (!insideTerminalBackend) {
 						ctx.ui.notify("/shirei stack branch requires Pi to be running inside tmux, Herdr, or Rex", "warning");
 						return;
 					}
